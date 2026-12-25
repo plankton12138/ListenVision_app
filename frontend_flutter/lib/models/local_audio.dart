@@ -13,9 +13,9 @@ class LocalAudio {
   final int duration;
   final Uint8List? albumArt;
   final String? url; // 来源URL（如B站视频地址）
-  bool isFavorite; // 是否收藏
+  final bool isFavorite; // 是否收藏
 
-  LocalAudio({
+  const LocalAudio({
     this.id,
     required this.filePath,
     required this.title,
@@ -52,7 +52,7 @@ class LocalAudio {
     );
   }
 
-  /// 转换为Map（用于数据库存储）
+  /// 转换为Map（用于 JSON/队列序列化，不含二进制 albumArt 以避免膨胀 SharedPreferences）
   Map<String, dynamic> toMap() {
     return {
       'id': id,
@@ -61,7 +61,6 @@ class LocalAudio {
       'artist': artist,
       'duration': duration,
       if (albumTitle != null) 'albumTitle': albumTitle,
-      'albumArt': albumArt,
       'url': url,
       'isFavorite': isFavorite ? 1 : 0,
     };

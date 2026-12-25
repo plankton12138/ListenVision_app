@@ -21,34 +21,55 @@ class HistoryGroup {
   /// - 刚刚（1小时内）
   /// - 今天
   /// - 昨天
-  /// - 更早（按日期显示）
-  static List<HistoryGroup> groupByTime(List<PlayHistory> history) {
-    final now = DateTime.now();
+  /// - 更早（按真实日期倒序显示）
+  static List<HistoryGroup> groupByTime(
+    List<PlayHistory> history, {
+    DateTime? now,
+  }) {
+    final reference = now ?? DateTime.now();
+    final todayUtc = DateTime.utc(
+      reference.year,
+      reference.month,
+      reference.day,
+    );
     final groups = <String, List<PlayHistory>>{};
+    final groupDates = <String, DateTime>{};
 
     for (final item in history) {
-      final diff = now.difference(item.playedAt);
-      String key;
+      final playedAt = item.playedAt;
+      final playedDayUtc = DateTime.utc(
+        playedAt.year,
+        playedAt.month,
+        playedAt.day,
+      );
+      final diff = reference.difference(playedAt);
+      final dayDiff = todayUtc.difference(playedDayUtc).inDays;
 
-      if (diff.inMinutes < 60) {
+      String key;
+      if (diff.isNegative) {
+        // 防御未来时间戳（例如系统时钟回拨），避免误入 "刚刚" 或 "昨天"
+        key = dayDiff == 0
+            ? '刚刚'
+            : '${playedAt.year}年${playedAt.month}月${playedAt.day}日';
+      } else if (diff.inMinutes < 60) {
         key = '刚刚';
-      } else if (item.playedAt.day == now.day &&
-          item.playedAt.month == now.month &&
-          item.playedAt.year == now.year) {
+      } else if (dayDiff == 0) {
         key = '今天';
-      } else if (item.playedAt.day == now.day - 1 &&
-          item.playedAt.month == now.month &&
-          item.playedAt.year == now.year) {
+      } else if (dayDiff == 1) {
         key = '昨天';
       } else {
-        key = '${item.playedAt.year}年${item.playedAt.month}月${item.playedAt.day}日';
+        key = '${playedAt.year}年${playedAt.month}月${playedAt.day}日';
       }
 
       groups.putIfAbsent(key, () => []).add(item);
+      final existingDate = groupDates[key];
+      if (existingDate == null || playedDayUtc.isAfter(existingDate)) {
+        groupDates[key] = playedDayUtc;
+      }
     }
 
-    // 定义排序顺序
-    final order = ['刚刚', '今天', '昨天'];
+    // 定义相对时间标签排序顺序
+    const order = ['刚刚', '今天', '昨天'];
 
     final sortedEntries = groups.entries.toList()
       ..sort((a, b) {
@@ -57,13 +78,14 @@ class HistoryGroup {
         if (aIndex >= 0 && bIndex >= 0) return aIndex.compareTo(bIndex);
         if (aIndex >= 0) return -1;
         if (bIndex >= 0) return 1;
-        return b.key.compareTo(a.key);
+        final aDate = groupDates[a.key]!;
+        final bDate = groupDates[b.key]!;
+        return bDate.compareTo(aDate);
       });
 
-    return sortedEntries.map((e) => HistoryGroup(
-      label: e.key,
-      items: e.value,
-    )).toList();
+    return sortedEntries
+        .map((e) => HistoryGroup(label: e.key, items: e.value))
+        .toList();
   }
 
   /// 分组中的歌曲数量

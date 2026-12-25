@@ -1,3 +1,5 @@
+import 'package:sqflite/sqflite.dart';
+
 import '../../core/utils/app_logger.dart';
 import '../../core/utils/local_track_id.dart';
 import '../../models/audio.dart';
@@ -14,27 +16,37 @@ class TrackDao {
 
   TrackDao(this._db);
 
+  /// 关联的底层数据库实例（供 Repository 复用注入依赖）
+  AppDatabase get appDatabase => _db;
+
   // ==================== 插入/更新 ====================
 
   /// 插入或更新 Track（UPSERT）
   ///
-  /// 如果 track 已存在（根据 source_id 判断），则更新；否则插入。
+  /// 如果 track 已存在（根据 source_id 判断），则仅合并非空元数据而不覆写
+  /// 收藏/下载/播放次数/在线状态/封面 BLOB 等状态字段；否则插入新行。
   /// 返回 Track 的数据库 ID。
   Future<int> insertOrUpdate(CachedTrack track) async {
     final map = track.toMapForInsert();
     return await _db.insertOrUpdateTrack(map);
   }
 
-  /// 批量插入或更新
+  /// 批量插入或更新（单事务提交）
   ///
   /// 用于搜索结果批量缓存到本地。
   Future<List<int>> insertOrUpdateBatch(List<CachedTrack> tracks) async {
-    final ids = <int>[];
-    for (final track in tracks) {
-      final id = await insertOrUpdate(track);
-      ids.add(id);
-    }
-    return ids;
+    if (tracks.isEmpty) return [];
+    return await _db.transaction((txn) async {
+      final ids = <int>[];
+      for (final track in tracks) {
+        final id = await _db.insertOrUpdateTrackInTransaction(
+          txn,
+          track.toMapForInsert(),
+        );
+        ids.add(id);
+      }
+      return ids;
+    });
   }
 
   // ==================== 查询 ====================
@@ -49,7 +61,7 @@ class TrackDao {
   /// 根据 source_id 获取 Track
   ///
   /// 这是最常用的查询方式，因为 source_id 是业务层面的唯一标识
-  /// （如 BVID 或本地文件路径）。
+  /// （如 BVID 或本地文件路径哈希 ID）。
   Future<CachedTrack?> getBySourceId(String sourceId) async {
     final map = await _db.getTrackBySourceId(sourceId);
     if (map == null) return null;
@@ -111,16 +123,31 @@ class TrackDao {
     return maps.map((m) => CachedTrack.fromMap(m)).toList();
   }
 
-  /// 检查 Track 是否存在
+  /// 检查 Track 是否存在（仅查询标量，避免读取整行及封面 BLOB）
   Future<bool> exists(String sourceId) async {
-    final track = await getBySourceId(sourceId);
-    return track != null;
+    final db = await _db.database;
+    final rows = await db.query(
+      'tracks',
+      columns: ['1'],
+      where: 'source_id = ?',
+      whereArgs: [sourceId],
+      limit: 1,
+    );
+    return rows.isNotEmpty;
   }
 
-  /// 检查是否已下载
+  /// 检查是否已下载（仅查询 is_downloaded 列，避免读取封面 BLOB）
   Future<bool> isDownloaded(String sourceId) async {
-    final track = await getBySourceId(sourceId);
-    return track?.isDownloaded ?? false;
+    final db = await _db.database;
+    final rows = await db.query(
+      'tracks',
+      columns: ['is_downloaded'],
+      where: 'source_id = ?',
+      whereArgs: [sourceId],
+      limit: 1,
+    );
+    if (rows.isEmpty) return false;
+    return rows.first['is_downloaded'] == 1;
   }
 
   // ==================== 更新 ====================
@@ -141,60 +168,77 @@ class TrackDao {
     AppLogger.info('TrackDao', '标记为已下载: id=$id, path=$localPath');
   }
 
-  /// 更新最后播放时间
+  /// 更新最后播放时间（不重置 local_play_count）
   Future<void> updateLastPlayed(int id) async {
     await _db.updateTrack(id, {
       'last_played_at': DateTime.now().toIso8601String(),
-      'local_play_count': 1, // 这里需要累加，实际应该在 Repository 层处理
     });
   }
 
-  /// 增加本地播放次数
+  /// 原子递增本地播放次数并刷新 last_played_at / updated_at
   Future<void> incrementPlayCount(int id) async {
-    final track = await getById(id);
-    if (track == null) return;
-
-    await _db.updateTrack(id, {
-      'local_play_count': track.localPlayCount + 1,
-      'last_played_at': DateTime.now().toIso8601String(),
-    });
+    final db = await _db.database;
+    final now = DateTime.now().toIso8601String();
+    await db.rawUpdate(
+      '''
+      UPDATE tracks
+      SET local_play_count = COALESCE(local_play_count, 0) + 1,
+          last_played_at = ?,
+          updated_at = ?
+      WHERE id = ?
+      ''',
+      [now, now, id],
+    );
   }
 
   /// 标记轨道为未下载状态
   Future<void> markAsNotDownloaded(String sourceId) async {
-    final track = await getBySourceId(sourceId);
-    if (track == null) return;
-
-    await _db.updateTrack(track.id, {
-      'is_downloaded': 0,
-      'local_path': null,
-      'updated_at': DateTime.now().toIso8601String(),
-    });
-
-    AppLogger.info('TrackDao', '标记为未下载: $sourceId');
+    final db = await _db.database;
+    final updated = await db.update(
+      'tracks',
+      {
+        'is_downloaded': 0,
+        'local_path': null,
+        'updated_at': DateTime.now().toIso8601String(),
+      },
+      where: 'source_id = ?',
+      whereArgs: [sourceId],
+    );
+    if (updated > 0) {
+      AppLogger.info('TrackDao', '标记为未下载: $sourceId');
+    }
   }
 
-  /// 批量更新下载状态
+  /// 批量更新下载状态（单事务 + 分块）
   Future<void> batchUpdateDownloadStatus(
     List<String> sourceIds,
     bool downloaded,
   ) async {
-    if (sourceIds.isEmpty) return;
+    final ids = sourceIds.toSet().toList();
+    if (ids.isEmpty) return;
 
-    for (final sourceId in sourceIds) {
-      final track = await getBySourceId(sourceId);
-      if (track != null) {
-        await _db.updateTrack(track.id, {
+    final now = DateTime.now().toIso8601String();
+    await _db.transaction((txn) async {
+      for (var start = 0; start < ids.length; start += 500) {
+        final chunk = ids.sublist(start, (start + 500).clamp(0, ids.length));
+        final placeholders = List.filled(chunk.length, '?').join(',');
+        final values = <String, dynamic>{
           'is_downloaded': downloaded ? 1 : 0,
-          'local_path': downloaded ? track.localPath : null,
-          'updated_at': DateTime.now().toIso8601String(),
-        });
+          if (!downloaded) 'local_path': null,
+          'updated_at': now,
+        };
+        await txn.update(
+          'tracks',
+          values,
+          where: 'source_id IN ($placeholders)',
+          whereArgs: chunk,
+        );
       }
-    }
+    });
 
     AppLogger.info(
       'TrackDao',
-      '批量更新下载状态: ${sourceIds.length} 个轨道, downloaded=$downloaded',
+      '批量更新下载状态: ${ids.length} 个轨道, downloaded=$downloaded',
     );
   }
 
@@ -220,16 +264,21 @@ class TrackDao {
   ///
   /// 在播放时被动检测或懒检测后调用，更新 online_status 及检测时间。
   Future<void> updateOnlineStatus(String sourceId, OnlineStatus status) async {
-    final track = await getBySourceId(sourceId);
-    if (track == null) return;
-
-    await _db.updateTrack(track.id, {
-      'online_status': status.value,
-      'last_online_check_at': DateTime.now().toIso8601String(),
-      'updated_at': DateTime.now().toIso8601String(),
-    });
-
-    AppLogger.info('TrackDao', '更新在线状态: $sourceId -> $status');
+    final db = await _db.database;
+    final now = DateTime.now().toIso8601String();
+    final updated = await db.update(
+      'tracks',
+      {
+        'online_status': status.value,
+        'last_online_check_at': now,
+        'updated_at': now,
+      },
+      where: 'source_id = ?',
+      whereArgs: [sourceId],
+    );
+    if (updated > 0) {
+      AppLogger.info('TrackDao', '更新在线状态: $sourceId -> $status');
+    }
   }
 
   /// 获取在线状态过期的 Track（需要重新检测的）
@@ -245,7 +294,7 @@ class TrackDao {
     final db = await _db.database;
 
     final conditions = <String>[
-      "(last_online_check_at IS NULL OR last_online_check_at < ?)",
+      '(last_online_check_at IS NULL OR last_online_check_at < ?)',
     ];
     final args = <dynamic>[
       DateTime.now().subtract(olderThan).toIso8601String(),
@@ -329,9 +378,14 @@ class TrackDao {
 
   /// 根据 source_id 删除
   Future<void> deleteBySourceId(String sourceId) async {
-    final track = await getBySourceId(sourceId);
-    if (track != null) {
-      await delete(track.id);
+    final db = await _db.database;
+    final deleted = await db.delete(
+      'tracks',
+      where: 'source_id = ?',
+      whereArgs: [sourceId],
+    );
+    if (deleted > 0) {
+      AppLogger.info('TrackDao', '删除 Track: sourceId=$sourceId');
     }
   }
 
@@ -339,14 +393,15 @@ class TrackDao {
 
   /// 从 Audio 创建并保存 Track
   ///
-  /// 用于搜索结果转换为本地缓存。
+  /// 用于搜索结果转换为本地缓存。仅合并非空元数据，不会抹除已有轨道的
+  /// is_favorite / is_downloaded / local_path / local_play_count / online_status / cover_blob。
   Future<CachedTrack> saveFromAudio(Audio audio) async {
-    // 始终将 Audio 元数据合并到数据库（Upsert），
-    // 确保已有 track 也能获得更完整的 metadata（如 duration、title 等）
     final track = CachedTrack.fromAudio(audio);
-    final id = await insertOrUpdate(track);
+    final id = await _db.insertOrUpdateTrack(
+      track.toMapForInsert(),
+      overwriteStatusFields: false,
+    );
 
-    // 重新获取以获取完整数据（包括创建时间等）
     final saved = await getById(id);
     return saved ?? track.copyWith(id: id);
   }
@@ -359,7 +414,6 @@ class TrackDao {
 
     final existing = await getBySourceId(localId);
     if (existing != null) {
-      // 已存在，可能需要更新
       return existing;
     }
 
@@ -367,7 +421,7 @@ class TrackDao {
     final id = await insertOrUpdate(track);
 
     final saved = await getById(id);
-    return saved!;
+    return saved ?? track.copyWith(id: id);
   }
 
   // ==================== 统计 ====================
@@ -378,15 +432,21 @@ class TrackDao {
     return stats['tracks'] ?? 0;
   }
 
-  /// 获取已下载数量
+  /// 获取已下载数量（SQL COUNT，不加载行与 BLOB）
   Future<int> getDownloadedCount() async {
-    final tracks = await getDownloadedTracks();
-    return tracks.length;
+    final db = await _db.database;
+    final result = await db.rawQuery(
+      'SELECT COUNT(*) FROM tracks WHERE is_downloaded = 1',
+    );
+    return Sqflite.firstIntValue(result) ?? 0;
   }
 
-  /// 获取收藏数量
+  /// 获取收藏数量（SQL COUNT，不加载行与 BLOB）
   Future<int> getFavoriteCount() async {
-    final tracks = await getFavoriteTracks();
-    return tracks.length;
+    final db = await _db.database;
+    final result = await db.rawQuery(
+      'SELECT COUNT(*) FROM tracks WHERE is_favorite = 1',
+    );
+    return Sqflite.firstIntValue(result) ?? 0;
   }
 }

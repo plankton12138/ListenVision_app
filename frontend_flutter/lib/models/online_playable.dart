@@ -1,6 +1,8 @@
 import 'dart:typed_data';
-import 'playable_audio.dart';
+
+import '../core/utils/local_track_id.dart';
 import 'audio.dart';
+import 'playable_audio.dart';
 import 'playlist.dart';
 
 /// 在线音频的 Playable 实现
@@ -31,11 +33,18 @@ class OnlinePlayable extends PlayableAudio {
   /// 从 Map 创建（用于反序列化）
   factory OnlinePlayable.fromMap(Map<String, dynamic> map) {
     final audio = Audio.fromDto(map);
-    return OnlinePlayable(audio);
+    final proxyUrl = map['proxyUrl'] as String? ?? map['proxy_url'] as String?;
+    return OnlinePlayable(audio, proxyUrl);
   }
 
   @override
-  String get id => _audio.cid != null ? '${_audio.id}_${_audio.cid}' : _audio.id;
+  String get id => bilibiliTrackSourceId(original.id, cid: original.cid);
+
+  /// 原始 BVID
+  String get bvid => original.id;
+
+  /// B 站视频分 P ID
+  int? get cid => original.cid;
 
   @override
   String? get albumTitle => _audio.albumTitle;
@@ -68,7 +77,7 @@ class OnlinePlayable extends PlayableAudio {
   Map<String, dynamic> toMap() {
     return {
       ..._audio.toDto(),
-      'proxyUrl': _proxyUrl,
+      if (_proxyUrl != null) 'proxyUrl': _proxyUrl,
       'playableType': 'online',
     };
   }
@@ -96,4 +105,13 @@ class OnlinePlayable extends PlayableAudio {
     );
     return OnlinePlayable.fromAudio(audio, null);
   }
+
+  @override
+  bool operator ==(Object other) {
+    if (identical(this, other)) return true;
+    return other is OnlinePlayable && other.id == id;
+  }
+
+  @override
+  int get hashCode => id.hashCode;
 }

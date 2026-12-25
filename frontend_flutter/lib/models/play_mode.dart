@@ -35,7 +35,7 @@ extension PlayModeExtension on PlayMode {
   String get icon {
     switch (this) {
       case PlayMode.sequence:
-        return '🔀';
+        return '➡️';
       case PlayMode.loopAll:
         return '🔁';
       case PlayMode.shuffle:

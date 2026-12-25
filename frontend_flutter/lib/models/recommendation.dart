@@ -1,5 +1,7 @@
 import 'package:freezed_annotation/freezed_annotation.dart';
 
+import 'audio.dart';
+
 part 'recommendation.freezed.dart';
 part 'recommendation.g.dart';
 
@@ -41,16 +43,29 @@ abstract class Recommendation with _$Recommendation {
   }
 
   /// 从 Audio 转换
-  factory Recommendation.fromAudio(dynamic audio, {RecommendationType type = RecommendationType.video}) {
-    // 支持 Audio 实体或 Map 格式
-    if (audio is Map<String, dynamic>) {
-      return Recommendation.fromDto(audio);
+  factory Recommendation.fromAudio(
+    dynamic audio, {
+    RecommendationType type = RecommendationType.video,
+  }) {
+    if (audio is Audio) {
+      return Recommendation(
+        id: audio.id,
+        title: audio.title,
+        description: audio.description,
+        coverUrl: audio.coverUrl,
+        duration: audio.duration != null ? audio.formattedDuration : null,
+        artist: audio.artist ?? audio.uploader,
+        playCount: audio.playCount,
+        type: type,
+      );
     }
-    // 假设是 Audio 实体（这里需要避免循环引用，所以简化处理）
-    return Recommendation(
-      id: '',
-      title: '',
-      type: type,
+    if (audio is Map<String, dynamic>) {
+      return Recommendation.fromDto(audio).copyWith(type: type);
+    }
+    throw ArgumentError.value(
+      audio,
+      'audio',
+      'Expected Audio or Map<String, dynamic>',
     );
   }
 
@@ -230,10 +245,10 @@ abstract class RecommendationResponse with _$RecommendationResponse {
   factory RecommendationResponse.fromJson(Map<String, dynamic> json) => _$RecommendationResponseFromJson(json);
 
   /// 是否有更多数据
-  bool get hasMore => (page * pageSize) < total;
+  bool get hasMore => pageSize > 0 && (page * pageSize) < total;
 
   /// 总页数
-  int get totalPages => (total / pageSize).ceil();
+  int get totalPages => pageSize <= 0 ? 0 : (total / pageSize).ceil();
 }
 
 /// 个性化推荐响应

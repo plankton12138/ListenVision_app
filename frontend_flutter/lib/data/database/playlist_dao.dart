@@ -1,3 +1,5 @@
+import 'package:sqflite/sqflite.dart';
+
 import '../../core/utils/app_logger.dart';
 import 'app_database.dart';
 
@@ -10,17 +12,21 @@ class PlaylistDao {
 
   PlaylistDao(this._db);
 
+  /// 关联的底层数据库实例（供 Repository 复用注入依赖）
+  AppDatabase get appDatabase => _db;
+
   // ==================== Playlists CRUD ====================
 
   /// 插入歌单
   Future<int> insertPlaylist(Map<String, dynamic> playlist) async {
     final db = await _db.database;
+    final now = DateTime.now().toIso8601String();
+    final data = Map<String, dynamic>.from(playlist);
+    data['created_at'] ??= now;
+    data['updated_at'] = now;
 
-    playlist['created_at'] ??= DateTime.now().toIso8601String();
-    playlist['updated_at'] = DateTime.now().toIso8601String();
-
-    final id = await db.insert('playlists', playlist);
-    AppLogger.info('PlaylistDao', '插入歌单: $id - ${playlist['name']}');
+    final id = await db.insert('playlists', data);
+    AppLogger.info('PlaylistDao', '插入歌单: $id - ${data['name']}');
     return id;
   }
 
@@ -31,18 +37,6 @@ class PlaylistDao {
       'playlists',
       where: 'id = ?',
       whereArgs: [id],
-      limit: 1,
-    );
-    return maps.isNotEmpty ? maps.first : null;
-  }
-
-  /// 根据 server_id 获取歌单
-  Future<Map<String, dynamic>?> getPlaylistByServerId(String serverId) async {
-    final db = await _db.database;
-    final maps = await db.query(
-      'playlists',
-      where: 'server_id = ?',
-      whereArgs: [serverId],
       limit: 1,
     );
     return maps.isNotEmpty ? maps.first : null;
@@ -93,8 +87,9 @@ class PlaylistDao {
   /// 更新歌单
   Future<void> updatePlaylist(int id, Map<String, dynamic> data) async {
     final db = await _db.database;
-    data['updated_at'] = DateTime.now().toIso8601String();
-    await db.update('playlists', data, where: 'id = ?', whereArgs: [id]);
+    final payload = Map<String, dynamic>.from(data);
+    payload['updated_at'] = DateTime.now().toIso8601String();
+    await db.update('playlists', payload, where: 'id = ?', whereArgs: [id]);
     AppLogger.info('PlaylistDao', '更新歌单: $id');
   }
 
@@ -107,48 +102,28 @@ class PlaylistDao {
     AppLogger.info('PlaylistDao', '删除歌单: $id');
   }
 
-  /// 从服务器数据插入或更新歌单（UPSERT）
-  Future<int> upsertPlaylistFromServer(Map<String, dynamic> serverData) async {
-    final serverId = serverData['server_id'] as String?;
-    if (serverId == null) {
-      throw ArgumentError('server_id 不能为空');
-    }
-
-    // 检查是否已存在
-    final existing = await getPlaylistByServerId(serverId);
-    if (existing != null) {
-      // 更新
-      final id = existing['id'] as int;
-      await updatePlaylist(id, serverData);
-      return id;
-    } else {
-      // 插入
-      return await insertPlaylist(serverData);
-    }
-  }
-
   // ==================== Playlist Items CRUD ====================
 
-  /// 添加歌曲到歌单
+  /// 添加歌曲到歌单（原子写入并更新 item_count；position 为空时追加到末尾）
   Future<int> addItemToPlaylist(
     int playlistId,
-    int trackId,
-    int position,
-  ) async {
-    final db = await _db.database;
-
-    final id = await db.insert('playlist_items', {
-      'playlist_id': playlistId,
-      'track_id': trackId,
-      'position': position,
-      'added_at': DateTime.now().toIso8601String(),
+    int trackId, [
+    int? position,
+  ]) async {
+    final id = await _db.transaction((txn) async {
+      final resolvedPosition =
+          position ?? await _getNextPosition(txn, playlistId);
+      final insertedId = await txn.insert('playlist_items', {
+        'playlist_id': playlistId,
+        'track_id': trackId,
+        'position': resolvedPosition,
+        'added_at': DateTime.now().toIso8601String(),
+      });
+      await _updatePlaylistItemCount(txn, playlistId);
+      return insertedId;
     });
 
     AppLogger.info('PlaylistDao', '添加歌曲到歌单: 歌单=$playlistId, Track=$trackId');
-
-    // 更新歌单的 item_count
-    await _updatePlaylistItemCount(playlistId);
-
     return id;
   }
 
@@ -173,19 +148,18 @@ class PlaylistDao {
     );
   }
 
-  /// 从歌单移除歌曲
+  /// 从歌单移除歌曲（原子删除并更新 item_count）
   Future<void> removeItemFromPlaylist(int playlistId, int trackId) async {
-    final db = await _db.database;
-    await db.delete(
-      'playlist_items',
-      where: 'playlist_id = ? AND track_id = ?',
-      whereArgs: [playlistId, trackId],
-    );
+    await _db.transaction((txn) async {
+      await txn.delete(
+        'playlist_items',
+        where: 'playlist_id = ? AND track_id = ?',
+        whereArgs: [playlistId, trackId],
+      );
+      await _updatePlaylistItemCount(txn, playlistId);
+    });
 
     AppLogger.info('PlaylistDao', '从歌单移除歌曲: 歌单=$playlistId, Track=$trackId');
-
-    // 更新歌单的 item_count
-    await _updatePlaylistItemCount(playlistId);
   }
 
   /// 更新歌单项位置
@@ -204,9 +178,7 @@ class PlaylistDao {
     int playlistId,
     List<Map<String, dynamic>> items,
   ) async {
-    final db = await _db.database;
-
-    await db.transaction((txn) async {
+    await _db.transaction((txn) async {
       final batch = txn.batch();
       for (var i = 0; i < items.length; i++) {
         batch.update(
@@ -222,31 +194,28 @@ class PlaylistDao {
     AppLogger.info('PlaylistDao', '重排序歌单项: 歌单=$playlistId, ${items.length}项');
   }
 
-  /// 清空歌单
+  /// 清空歌单（原子清空并更新 item_count）
   Future<void> clearPlaylist(int playlistId) async {
-    final db = await _db.database;
-    await db.delete(
-      'playlist_items',
-      where: 'playlist_id = ?',
-      whereArgs: [playlistId],
-    );
+    await _db.transaction((txn) async {
+      await txn.delete(
+        'playlist_items',
+        where: 'playlist_id = ?',
+        whereArgs: [playlistId],
+      );
+      await _updatePlaylistItemCount(txn, playlistId);
+    });
 
     AppLogger.info('PlaylistDao', '清空歌单: $playlistId');
-
-    // 更新歌单的 item_count
-    await _updatePlaylistItemCount(playlistId);
   }
 
   /// 同步歌单项到本地
   ///
-  /// 完全替换歌单的所有项（用于从服务器同步）
+  /// 完全替换歌单的所有项并在同一事务中刷新 item_count
   Future<void> syncPlaylistItems(
     int playlistId,
     List<Map<String, dynamic>> items,
   ) async {
-    final db = await _db.database;
-
-    await db.transaction((txn) async {
+    await _db.transaction((txn) async {
       // 1. 清空现有项
       await txn.delete(
         'playlist_items',
@@ -255,29 +224,40 @@ class PlaylistDao {
       );
 
       // 2. 插入新项
+      final now = DateTime.now().toIso8601String();
       for (var i = 0; i < items.length; i++) {
         final item = items[i];
         await txn.insert('playlist_items', {
           'playlist_id': playlistId,
           'track_id': item['track_id'],
           'position': i,
-          'added_at': item['added_at'] ?? DateTime.now().toIso8601String(),
+          'added_at': item['added_at'] ?? now,
         });
       }
+
+      // 3. 在同一事务内更新歌单的 item_count
+      await _updatePlaylistItemCount(txn, playlistId);
     });
 
     AppLogger.info('PlaylistDao', '同步歌单项: 歌单=$playlistId, ${items.length}项');
-
-    // 更新歌单的 item_count
-    await _updatePlaylistItemCount(playlistId);
   }
 
   // ==================== 辅助方法 ====================
 
-  /// 更新歌单的歌曲数量
-  Future<void> _updatePlaylistItemCount(int playlistId) async {
-    final db = await _db.database;
+  Future<int> _getNextPosition(DatabaseExecutor db, int playlistId) async {
+    final result = await db.rawQuery(
+      'SELECT MAX(position) AS max_pos FROM playlist_items WHERE playlist_id = ?',
+      [playlistId],
+    );
+    final maxPos = result.first['max_pos'] as int?;
+    return maxPos == null ? 0 : maxPos + 1;
+  }
 
+  /// 更新歌单的歌曲数量
+  Future<void> _updatePlaylistItemCount(
+    DatabaseExecutor db,
+    int playlistId,
+  ) async {
     final result = await db.rawQuery(
       'SELECT COUNT(*) as count FROM playlist_items WHERE playlist_id = ?',
       [playlistId],
@@ -298,6 +278,7 @@ class PlaylistDao {
     final db = await _db.database;
     final result = await db.query(
       'playlist_items',
+      columns: ['1'],
       where: 'playlist_id = ? AND track_id = ?',
       whereArgs: [playlistId, trackId],
       limit: 1,

@@ -47,6 +47,8 @@ extension DownloadStatusExtension on DownloadStatus {
   }
 }
 
+const Object _unset = Object();
+
 /// 下载任务实体
 class DownloadTask {
   final int? id;
@@ -77,6 +79,7 @@ class DownloadTask {
   final bool userPaused;
   final DateTime? createdAt;
   final DateTime? updatedAt;
+  final DateTime? completedAt;
 
   const DownloadTask({
     this.id,
@@ -103,6 +106,7 @@ class DownloadTask {
     this.userPaused = false,
     this.createdAt,
     this.updatedAt,
+    this.completedAt,
   });
 
   /// 进度百分比
@@ -161,6 +165,9 @@ class DownloadTask {
       updatedAt: map['updated_at'] != null
           ? DateTime.tryParse(map['updated_at'] as String)
           : null,
+      completedAt: map['completed_at'] != null
+          ? DateTime.tryParse(map['completed_at'] as String)
+          : null,
     );
   }
 
@@ -192,61 +199,146 @@ class DownloadTask {
       'user_paused': userPaused ? 1 : 0,
       if (createdAt != null) 'created_at': createdAt!.toIso8601String(),
       if (updatedAt != null) 'updated_at': updatedAt!.toIso8601String(),
+      if (completedAt != null) 'completed_at': completedAt!.toIso8601String(),
     };
   }
 
-  /// 创建副本，允许修改部分字段
+  /// 创建副本，允许修改或显式清空（传入 null）任意可空字段
   DownloadTask copyWith({
-    int? id,
-    int? trackId,
+    Object? id = _unset,
+    Object? trackId = _unset,
     String? url,
     String? savePath,
     int? downloadedBytes,
     int? totalBytes,
     DownloadStatus? status,
-    String? originalUrl,
-    String? title,
-    String? artist,
-    String? albumTitle,
-    String? coverUrl,
-    String? bvid,
-    int? cid,
-    String? errorMessage,
-    String? tempFilePath,
-    String? etag,
-    String? lastModified,
-    DateTime? lastProgressAt,
+    Object? originalUrl = _unset,
+    Object? title = _unset,
+    Object? artist = _unset,
+    Object? albumTitle = _unset,
+    Object? coverUrl = _unset,
+    Object? bvid = _unset,
+    Object? cid = _unset,
+    Object? errorMessage = _unset,
+    Object? tempFilePath = _unset,
+    Object? etag = _unset,
+    Object? lastModified = _unset,
+    Object? lastProgressAt = _unset,
     int? retryCount,
-    String? lastError,
+    Object? lastError = _unset,
     bool? userPaused,
-    DateTime? createdAt,
-    DateTime? updatedAt,
+    Object? createdAt = _unset,
+    Object? updatedAt = _unset,
+    Object? completedAt = _unset,
   }) {
     return DownloadTask(
-      id: id ?? this.id,
-      trackId: trackId ?? this.trackId,
+      id: identical(id, _unset) ? this.id : id as int?,
+      trackId: identical(trackId, _unset) ? this.trackId : trackId as int?,
       url: url ?? this.url,
       savePath: savePath ?? this.savePath,
       downloadedBytes: downloadedBytes ?? this.downloadedBytes,
       totalBytes: totalBytes ?? this.totalBytes,
       status: status ?? this.status,
-      originalUrl: originalUrl ?? this.originalUrl,
-      title: title ?? this.title,
-      artist: artist ?? this.artist,
-      albumTitle: albumTitle ?? this.albumTitle,
-      coverUrl: coverUrl ?? this.coverUrl,
-      bvid: bvid ?? this.bvid,
-      cid: cid ?? this.cid,
-      errorMessage: errorMessage ?? this.errorMessage,
-      tempFilePath: tempFilePath ?? this.tempFilePath,
-      etag: etag ?? this.etag,
-      lastModified: lastModified ?? this.lastModified,
-      lastProgressAt: lastProgressAt ?? this.lastProgressAt,
+      originalUrl: identical(originalUrl, _unset)
+          ? this.originalUrl
+          : originalUrl as String?,
+      title: identical(title, _unset) ? this.title : title as String?,
+      artist: identical(artist, _unset) ? this.artist : artist as String?,
+      albumTitle: identical(albumTitle, _unset)
+          ? this.albumTitle
+          : albumTitle as String?,
+      coverUrl: identical(coverUrl, _unset)
+          ? this.coverUrl
+          : coverUrl as String?,
+      bvid: identical(bvid, _unset) ? this.bvid : bvid as String?,
+      cid: identical(cid, _unset) ? this.cid : cid as int?,
+      errorMessage: identical(errorMessage, _unset)
+          ? this.errorMessage
+          : errorMessage as String?,
+      tempFilePath: identical(tempFilePath, _unset)
+          ? this.tempFilePath
+          : tempFilePath as String?,
+      etag: identical(etag, _unset) ? this.etag : etag as String?,
+      lastModified: identical(lastModified, _unset)
+          ? this.lastModified
+          : lastModified as String?,
+      lastProgressAt: identical(lastProgressAt, _unset)
+          ? this.lastProgressAt
+          : lastProgressAt as DateTime?,
       retryCount: retryCount ?? this.retryCount,
-      lastError: lastError ?? this.lastError,
+      lastError: identical(lastError, _unset)
+          ? this.lastError
+          : lastError as String?,
       userPaused: userPaused ?? this.userPaused,
-      createdAt: createdAt ?? this.createdAt,
-      updatedAt: updatedAt ?? this.updatedAt,
+      createdAt: identical(createdAt, _unset)
+          ? this.createdAt
+          : createdAt as DateTime?,
+      updatedAt: identical(updatedAt, _unset)
+          ? this.updatedAt
+          : updatedAt as DateTime?,
+      completedAt: identical(completedAt, _unset)
+          ? this.completedAt
+          : completedAt as DateTime?,
     );
   }
+
+  @override
+  bool operator ==(Object other) {
+    if (identical(this, other)) return true;
+    return other is DownloadTask &&
+        other.id == id &&
+        other.trackId == trackId &&
+        other.url == url &&
+        other.savePath == savePath &&
+        other.downloadedBytes == downloadedBytes &&
+        other.totalBytes == totalBytes &&
+        other.status == status &&
+        other.originalUrl == originalUrl &&
+        other.title == title &&
+        other.artist == artist &&
+        other.albumTitle == albumTitle &&
+        other.coverUrl == coverUrl &&
+        other.bvid == bvid &&
+        other.cid == cid &&
+        other.errorMessage == errorMessage &&
+        other.tempFilePath == tempFilePath &&
+        other.etag == etag &&
+        other.lastModified == lastModified &&
+        other.lastProgressAt == lastProgressAt &&
+        other.retryCount == retryCount &&
+        other.lastError == lastError &&
+        other.userPaused == userPaused &&
+        other.createdAt == createdAt &&
+        other.updatedAt == updatedAt &&
+        other.completedAt == completedAt;
+  }
+
+  @override
+  int get hashCode => Object.hashAll([
+    id,
+    trackId,
+    url,
+    savePath,
+    downloadedBytes,
+    totalBytes,
+    status,
+    originalUrl,
+    title,
+    artist,
+    albumTitle,
+    coverUrl,
+    bvid,
+    cid,
+    errorMessage,
+    tempFilePath,
+    etag,
+    lastModified,
+    lastProgressAt,
+    retryCount,
+    lastError,
+    userPaused,
+    createdAt,
+    updatedAt,
+    completedAt,
+  ]);
 }

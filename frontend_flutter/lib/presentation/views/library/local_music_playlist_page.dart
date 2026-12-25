@@ -95,18 +95,12 @@ class _LocalMusicPlaylistPageState
 
     if (confirmed != true || !mounted) return;
 
-    AppLogger.info('LocalMusicPlaylistPage', '批量移除: ${_selectedIds.length}项');
+    final idsToDelete = List<int>.from(_selectedIds);
+    AppLogger.info('LocalMusicPlaylistPage', '批量移除: ${idsToDelete.length}项');
 
-    // 逐个删除
-    int success = 0;
-    for (final id in _selectedIds) {
-      try {
-        await ref.read(localMusicViewModelProvider.notifier).deleteLocalMusic(id);
-        success++;
-      } catch (e) {
-        AppLogger.error('LocalMusicPlaylistPage', '移除失败 id=$id: $e');
-      }
-    }
+    final success = await ref
+        .read(localMusicViewModelProvider.notifier)
+        .batchDeleteLocalMusic(idsToDelete);
 
     if (mounted) {
       SnackbarHelper.showSuccess(context, '成功移除 $success 首歌曲');
@@ -199,10 +193,11 @@ class _LocalMusicPlaylistPageState
 
   /// 批量模式 AppBar
   AppBar _buildBatchAppBar() {
+    final onSurface = Theme.of(context).colorScheme.onSurface;
     return AppBar(
       leading: TextButton(
         onPressed: _exitBatchMode,
-        child: const Text('取消', style: TextStyle(color: Colors.white)),
+        child: Text('取消', style: TextStyle(color: onSurface)),
       ),
       title: const Text('批量操作'),
       centerTitle: true,
@@ -212,7 +207,7 @@ class _LocalMusicPlaylistPageState
             padding: const EdgeInsets.only(right: 16),
             child: Text(
               '已选 ${_selectedIds.length} 项',
-              style: const TextStyle(color: Colors.white),
+              style: TextStyle(color: onSurface),
             ),
           ),
         ),
@@ -516,7 +511,7 @@ class _LocalMusicPlaylistPageState
             width: 80,
             height: 80,
             child: CircularProgressIndicator(
-              value: current / total,
+              value: total > 0 ? (current / total).clamp(0.0, 1.0) : null,
               strokeWidth: 6,
             ),
           ),
@@ -658,6 +653,7 @@ class _LocalMusicPlaylistPageState
       initialIndex: 0,
     );
 
+    if (!mounted) return;
     ref.read(playbackViewModelProvider.notifier).play(playables.first, index: 0);
 
     if (context.mounted) {
@@ -671,8 +667,23 @@ class _LocalMusicPlaylistPageState
 
     try {
       final index = allAudios.indexWhere((a) => a.id == audio.id);
-      final playables = allAudios.map((a) => LocalPlayable.fromAudio(a)).toList();
       final source = QueueSource.userPlaylist('local_music', '本地音乐');
+      if (index == -1) {
+        final single = LocalPlayable.fromAudio(audio);
+        await ref.read(queueViewModelProvider.notifier).setQueueFromPlaylist(
+          [single],
+          source,
+          initialIndex: 0,
+        );
+        if (!mounted) return;
+        ref.read(playbackViewModelProvider.notifier).play(single, index: 0);
+        if (context.mounted) {
+          SnackbarHelper.showPlaying(context, audio.title, artist: audio.artist);
+        }
+        return;
+      }
+
+      final playables = allAudios.map((a) => LocalPlayable.fromAudio(a)).toList();
 
       await ref.read(queueViewModelProvider.notifier).setQueueFromPlaylist(
         playables,
@@ -680,6 +691,7 @@ class _LocalMusicPlaylistPageState
         initialIndex: index,
       );
 
+      if (!mounted) return;
       ref.read(playbackViewModelProvider.notifier).play(
         playables[index],
         index: index,

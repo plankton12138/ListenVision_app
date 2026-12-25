@@ -67,9 +67,6 @@ build/
 .android/
 .ios/
 .web/
-linux/
-windows/
-macos/
 dist/
 out/
 *.tgz
@@ -85,8 +82,7 @@ test/reports/
 
 # ---------- 数据库 ----------
 
-data/
-!frontend_flutter/lib/data/
+/data/
 *.db
 *.db-shm
 *.db-wal
@@ -111,7 +107,7 @@ nul
 node_modules/
 bs3.tar.gz
 better-sqlite3.tar.gz
-.claude/
+.claude/settings.local.json
 
 # 备份文件
 *.bak

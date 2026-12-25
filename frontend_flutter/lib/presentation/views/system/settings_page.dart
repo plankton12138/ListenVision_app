@@ -131,11 +131,14 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
               padding: const EdgeInsets.only(top: 12),
               child: Row(
                 children: [
-                  Icon(Icons.check_circle, color: Colors.green, size: 16),
+                  const Icon(Icons.check_circle, color: Colors.green, size: 16),
                   const SizedBox(width: 4),
-                  Text(
-                    result.summary,
-                    style: TextStyle(color: Colors.green, fontSize: 12),
+                  Expanded(
+                    child: Text(
+                      result.summary,
+                      style: const TextStyle(color: Colors.green, fontSize: 12),
+                      overflow: TextOverflow.ellipsis,
+                    ),
                   ),
                 ],
               ),
@@ -144,12 +147,12 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
               padding: const EdgeInsets.only(top: 12),
               child: Row(
                 children: [
-                  Icon(Icons.error, color: Colors.red, size: 16),
+                  const Icon(Icons.error, color: Colors.red, size: 16),
                   const SizedBox(width: 4),
                   Expanded(
                     child: Text(
                       message,
-                      style: TextStyle(color: Colors.red, fontSize: 12),
+                      style: const TextStyle(color: Colors.red, fontSize: 12),
                       overflow: TextOverflow.ellipsis,
                     ),
                   ),
@@ -210,7 +213,9 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
       child: Row(
         mainAxisAlignment: MainAxisAlignment.spaceBetween,
         children: [
-          const Text('深色模式', style: TextStyle(fontWeight: FontWeight.bold)),
+          const Expanded(
+            child: Text('深色模式', style: TextStyle(fontWeight: FontWeight.bold)),
+          ),
           Switch(
             value: isDarkMode,
             onChanged: (_) =>
@@ -236,21 +241,24 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
       child: Row(
         mainAxisAlignment: MainAxisAlignment.spaceBetween,
         children: [
-          Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              const Text('下载格式', style: TextStyle(fontWeight: FontWeight.bold)),
-              const SizedBox(height: 4),
-              Text(
-                !canConvert
-                    ? '此平台支持 M4A 下载'
-                    : currentFormat == 'mp3'
-                    ? 'MP3 格式（需要安装 FFmpeg）'
-                    : 'M4A 原始音频',
-                style: TextStyle(fontSize: 12, color: Colors.grey[600]),
-              ),
-            ],
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text('下载格式', style: TextStyle(fontWeight: FontWeight.bold)),
+                const SizedBox(height: 4),
+                Text(
+                  !canConvert
+                      ? '此平台支持 M4A 下载'
+                      : currentFormat == 'mp3'
+                      ? 'MP3 格式（需要安装 FFmpeg）'
+                      : 'M4A 原始音频',
+                  style: TextStyle(fontSize: 12, color: Colors.grey[600]),
+                ),
+              ],
+            ),
           ),
+          const SizedBox(width: 8),
           Switch(
             value: currentFormat == 'mp3',
             onChanged: !canConvert
@@ -259,7 +267,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                     final success = await storage.setDownloadFormat(
                       isMp3 ? 'mp3' : 'm4a',
                     );
-                    if (success) {
+                    if (success && mounted) {
                       setState(() {});
                     }
                   },
@@ -283,28 +291,38 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
       child: Row(
         mainAxisAlignment: MainAxisAlignment.spaceBetween,
         children: [
-          Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              const Row(
-                children: [
-                  Icon(Icons.image, size: 20),
-                  SizedBox(width: 8),
-                  Text('下载封面', style: TextStyle(fontWeight: FontWeight.bold)),
-                ],
-              ),
-              const SizedBox(height: 4),
-              Text(
-                downloadCover ? '下载时同时保存封面图片' : '跳过封面下载以节省流量和存储',
-                style: TextStyle(fontSize: 12, color: Colors.grey[600]),
-              ),
-            ],
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Row(
+                  children: [
+                    Icon(Icons.image, size: 20),
+                    SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        '下载封面',
+                        style: TextStyle(fontWeight: FontWeight.bold),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 4),
+                Text(
+                  downloadCover ? '下载时同时保存封面图片' : '跳过封面下载以节省流量和存储',
+                  style: TextStyle(fontSize: 12, color: Colors.grey[600]),
+                ),
+              ],
+            ),
           ),
+          const SizedBox(width: 8),
           Switch(
             value: downloadCover,
             onChanged: (value) async {
               await storage.setDownloadCover(value);
-              setState(() {});
+              if (mounted) {
+                setState(() {});
+              }
             },
           ),
         ],

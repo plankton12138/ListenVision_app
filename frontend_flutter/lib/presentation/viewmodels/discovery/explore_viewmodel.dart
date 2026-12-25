@@ -1,6 +1,7 @@
 import 'package:freezed_annotation/freezed_annotation.dart';
 import 'package:riverpod_annotation/riverpod_annotation.dart';
 
+import '../../../core/state/state_utils.dart';
 import '../../../core/utils/app_logger.dart';
 import '../../../services/bilibili_api_service.dart';
 
@@ -63,12 +64,23 @@ class ExploreItem {
   static int? _parseDuration(dynamic duration) {
     if (duration == null) return null;
     if (duration is int) return duration;
+    if (duration is num) return duration.toInt();
     if (duration is String) {
-      final parts = duration.split(':');
+      final trimmed = duration.trim();
+      if (trimmed.isEmpty) return null;
+      final asInt = int.tryParse(trimmed);
+      if (asInt != null) return asInt;
+      final parts = trimmed.split(':');
       if (parts.length == 2) {
         final minutes = int.tryParse(parts[0]) ?? 0;
         final seconds = int.tryParse(parts[1]) ?? 0;
         return minutes * 60 + seconds;
+      }
+      if (parts.length == 3) {
+        final hours = int.tryParse(parts[0]) ?? 0;
+        final minutes = int.tryParse(parts[1]) ?? 0;
+        final seconds = int.tryParse(parts[2]) ?? 0;
+        return hours * 3600 + minutes * 60 + seconds;
       }
     }
     return null;
@@ -79,6 +91,7 @@ class ExploreItem {
 class ExploreViewModel extends _$ExploreViewModel {
   BilibiliApiService? _api;
   static const _pageSize = 20;
+  bool _isLoadingNext = false;
 
   @override
   Future<ExploreState> build() async {
@@ -97,8 +110,19 @@ class ExploreViewModel extends _$ExploreViewModel {
     try {
       AppLogger.info('ExploreViewModel', '加载热门榜单: page=$page');
 
+      List<ExploreItem> existingItems = [];
+      if (page > 1) {
+        final currentState = state.valueOrNull;
+        if (currentState is ExploreStateLoaded &&
+            currentState.type == ExploreType.hot) {
+          existingItems = currentState.items;
+        }
+      }
+
       if (!ref.mounted) return false;
-      state = const AsyncLoading();
+      if (page <= 1) {
+        state = const AsyncLoading();
+      }
 
       final recommendations = await _api!.getRank(type: 'music');
 
@@ -115,27 +139,29 @@ class ExploreViewModel extends _$ExploreViewModel {
           bvid: rec.id,
           title: rec.title,
           author: rec.artist ?? '未知',
-          duration: int.tryParse(rec.duration ?? ''),
+          duration: ExploreItem._parseDuration(rec.duration),
           playCount: rec.playCount,
           coverUrl: rec.coverUrl,
           rank: rank++,
         ));
       }
 
+      final allItems = page > 1 ? [...existingItems, ...items] : items;
+
       if (!ref.mounted) return false;
       state = AsyncData(ExploreState.loaded(
-        items: items,
+        items: allItems,
         hasMore: hasMore,
         currentPage: page,
         type: ExploreType.hot,
       ));
 
-      AppLogger.info('ExploreViewModel', '热门榜单加载成功: ${items.length}条');
+      AppLogger.info('ExploreViewModel', '热门榜单加载成功: 新增${items.length}条，共${allItems.length}条');
       return true;
-    } catch (e) {
+    } catch (e, stack) {
       AppLogger.error('ExploreViewModel', '加载热门榜单失败: $e');
       if (!ref.mounted) return false;
-      state = AsyncError(e, StackTrace.current);
+      state = AsyncError(e, stack);
       return false;
     }
   }
@@ -146,8 +172,9 @@ class ExploreViewModel extends _$ExploreViewModel {
 
       List<ExploreItem> existingItems = [];
       if (append) {
-        final currentState = state.value;
-        if (currentState is ExploreStateLoaded && currentState.type == ExploreType.recommended) {
+        final currentState = state.valueOrNull;
+        if (currentState is ExploreStateLoaded &&
+            currentState.type == ExploreType.recommended) {
           existingItems = currentState.items;
         }
       }
@@ -164,7 +191,7 @@ class ExploreViewModel extends _$ExploreViewModel {
           bvid: rec.id,
           title: rec.title,
           author: rec.artist ?? '未知',
-          duration: int.tryParse(rec.duration ?? ''),
+          duration: ExploreItem._parseDuration(rec.duration),
           playCount: rec.playCount,
           coverUrl: rec.coverUrl,
         );
@@ -183,10 +210,10 @@ class ExploreViewModel extends _$ExploreViewModel {
 
       AppLogger.info('ExploreViewModel', '推荐加载成功: 新增${newItems.length}条，共${allItems.length}条');
       return true;
-    } catch (e) {
+    } catch (e, stack) {
       AppLogger.error('ExploreViewModel', '加载推荐失败: $e');
       if (!ref.mounted) return false;
-      state = AsyncError(e, StackTrace.current);
+      state = AsyncError(e, stack);
       return false;
     }
   }
@@ -195,8 +222,19 @@ class ExploreViewModel extends _$ExploreViewModel {
     try {
       AppLogger.info('ExploreViewModel', '加载最新发布: page=$page');
 
+      List<ExploreItem> existingItems = [];
+      if (page > 1) {
+        final currentState = state.valueOrNull;
+        if (currentState is ExploreStateLoaded &&
+            currentState.type == ExploreType.latest) {
+          existingItems = currentState.items;
+        }
+      }
+
       if (!ref.mounted) return false;
-      state = const AsyncLoading();
+      if (page <= 1) {
+        state = const AsyncLoading();
+      }
 
       final audios = await _api!.search(keyword: '', page: page, pageSize: _pageSize);
 
@@ -211,28 +249,34 @@ class ExploreViewModel extends _$ExploreViewModel {
         );
       }).toList();
 
+      final allItems = page > 1 ? [...existingItems, ...items] : items;
       final hasMore = items.length >= _pageSize;
 
       if (!ref.mounted) return false;
       state = AsyncData(ExploreState.loaded(
-        items: items,
+        items: allItems,
         hasMore: hasMore,
         currentPage: page,
         type: ExploreType.latest,
       ));
 
-      AppLogger.info('ExploreViewModel', '最新发布加载成功: ${items.length}条');
+      AppLogger.info('ExploreViewModel', '最新发布加载成功: 新增${items.length}条，共${allItems.length}条');
       return true;
-    } catch (e) {
+    } catch (e, stack) {
       AppLogger.error('ExploreViewModel', '加载最新发布失败: $e');
       if (!ref.mounted) return false;
-      state = AsyncError(e, StackTrace.current);
+      state = AsyncError(e, stack);
       return false;
     }
   }
 
   Future<bool> loadNext() async {
-    final currentState = state.value;
+    if (_isLoadingNext) {
+      AppLogger.debug('ExploreViewModel', '正在加载下一页，忽略重复请求');
+      return false;
+    }
+
+    final currentState = state.valueOrNull;
     if (currentState is! ExploreStateLoaded) {
       AppLogger.warn('ExploreViewModel', '当前非已加载状态，无法加载下一页');
       return false;
@@ -243,20 +287,25 @@ class ExploreViewModel extends _$ExploreViewModel {
       return false;
     }
 
-    final nextPage = currentState.currentPage + 1;
+    _isLoadingNext = true;
+    try {
+      final nextPage = currentState.currentPage + 1;
 
-    switch (currentState.type) {
-      case ExploreType.hot:
-        return await loadHotRanking(page: nextPage);
-      case ExploreType.recommended:
-        return await loadRecommended(page: nextPage, append: true);
-      case ExploreType.latest:
-        return await loadLatest(page: nextPage);
+      switch (currentState.type) {
+        case ExploreType.hot:
+          return await loadHotRanking(page: nextPage);
+        case ExploreType.recommended:
+          return await loadRecommended(page: nextPage, append: true);
+        case ExploreType.latest:
+          return await loadLatest(page: nextPage);
+      }
+    } finally {
+      _isLoadingNext = false;
     }
   }
 
   Future<bool> refresh() async {
-    final currentState = state.value;
+    final currentState = state.valueOrNull;
     ExploreType? currentType;
 
     if (currentState is ExploreStateLoaded) {
@@ -264,7 +313,7 @@ class ExploreViewModel extends _$ExploreViewModel {
     }
 
     if (currentType == null) {
-      return await loadHotRanking();
+      return await loadRecommended();
     }
 
     switch (currentType) {
@@ -278,7 +327,7 @@ class ExploreViewModel extends _$ExploreViewModel {
   }
 
   void clearError() {
-    if (state.value is ExploreStateError) {
+    if (state.hasError || state.valueOrNull is ExploreStateError) {
       state = const AsyncData(ExploreState.initial());
     }
   }

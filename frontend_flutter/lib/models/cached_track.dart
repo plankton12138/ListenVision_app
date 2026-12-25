@@ -169,34 +169,53 @@ class CachedTrack {
 
   /// 本地文件状态
   FileStatus get fileStatus {
-    if (isDownloaded && localPath != null) return FileStatus.localAvailable;
-    if (isDownloaded && localPath == null) return FileStatus.localMissing;
+    if (isDownloaded && localPath != null && localPath!.isNotEmpty) {
+      return FileStatus.localAvailable;
+    }
+    if (isDownloaded && (localPath == null || localPath!.isEmpty)) {
+      return FileStatus.localMissing;
+    }
     return FileStatus.remote;
   }
 
   /// 计算综合可用性
   TrackAvailability get availability {
     final hasLocal = fileStatus == FileStatus.localAvailable;
+    if (sourceType == TrackSource.local) {
+      return (hasLocal || (localPath != null && localPath!.isNotEmpty))
+          ? TrackAvailability.localOnly
+          : TrackAvailability.completelyUnavailable;
+    }
+
     final hasOnline = onlineStatus == OnlineStatus.available;
 
     if (hasLocal && hasOnline) return TrackAvailability.bothAvailable;
-    if (hasLocal && onlineStatus == OnlineStatus.unavailable) return TrackAvailability.localOnly;
-    if (hasLocal && onlineStatus == OnlineStatus.unchecked) return TrackAvailability.bothAvailable; // 乐观
+    if (hasLocal && onlineStatus == OnlineStatus.unavailable) {
+      return TrackAvailability.localOnly;
+    }
+    if (hasLocal && onlineStatus == OnlineStatus.unchecked) {
+      return TrackAvailability.bothAvailable; // 乐观
+    }
+    if (fileStatus == FileStatus.localMissing && hasOnline) {
+      return TrackAvailability.recoverable;
+    }
     if (!hasLocal && hasOnline) return TrackAvailability.onlineOnly;
-    if (fileStatus == FileStatus.localMissing && hasOnline) return TrackAvailability.recoverable;
-    if (!hasLocal && onlineStatus == OnlineStatus.unavailable) return TrackAvailability.completelyUnavailable;
+    if (!hasLocal && onlineStatus == OnlineStatus.unavailable) {
+      return TrackAvailability.completelyUnavailable;
+    }
     return TrackAvailability.unknown;
   }
 
   /// 是否可离线播放
-  bool get isAvailableOffline => isDownloaded && localPath != null;
+  bool get isAvailableOffline =>
+      isDownloaded && localPath != null && localPath!.isNotEmpty;
 
-  /// 获取播放源（优先本地）
+  /// 获取本地播放源路径（未下载时返回 null）
   String? get playableSource {
     if (localPath != null && localPath!.isNotEmpty) {
       return localPath;
     }
-    return coverUrl;
+    return null;
   }
 
   /// 从 Map 创建（数据库反序列化）
@@ -344,14 +363,17 @@ class CachedTrack {
   /// 转换为 Audio（用于现有播放器）
   Audio toAudio() {
     return Audio(
-      id: bvid ?? sourceId,
+      id: bvid ?? extractBvid(sourceId),
+      cid: extractCid(sourceId),
       title: title,
       artist: artist,
+      album: album,
       coverUrl: coverUrl,
       duration: duration,
       playCount: playCount,
       uploader: uploader,
       uploaderMid: uploaderMid,
+      localPath: localPath,
     );
   }
 
@@ -362,23 +384,30 @@ class CachedTrack {
       filePath: localPath ?? '',
       title: title,
       artist: artist ?? '未知艺术家',
+      albumTitle: album,
       duration: duration ?? 0,
       albumArt: coverBlob,
+      isFavorite: isFavorite,
     );
   }
 
   /// 从 Audio 创建（用于B站搜索结果转换）
   factory CachedTrack.fromAudio(Audio audio) {
+    final canonicalBvid = extractBvid(audio.id);
+    final resolvedCid = audio.cid ?? extractCid(audio.id);
+    final sourceId = audio.id.startsWith('local_')
+        ? audio.id
+        : bilibiliTrackSourceId(canonicalBvid, cid: resolvedCid);
     return CachedTrack(
       id: 0, // 插入时由数据库生成
-      sourceId: audio.id,
+      sourceId: sourceId,
       sourceType: TrackSource.bilibili,
       title: audio.title,
       artist: audio.artist,
       album: audio.album,
       duration: audio.duration,
       coverUrl: audio.coverUrl,
-      bvid: audio.id,
+      bvid: canonicalBvid,
       uploader: audio.uploader,
       uploaderMid: audio.uploaderMid,
       playCount: audio.playCount,
@@ -394,6 +423,7 @@ class CachedTrack {
       sourceType: TrackSource.local,
       title: localAudio.title,
       artist: localAudio.artist,
+      album: localAudio.albumTitle,
       duration: localAudio.duration,
       coverBlob: localAudio.albumArt,
       bvid: localId,
@@ -435,9 +465,44 @@ class CachedTrack {
   @override
   bool operator ==(Object other) {
     if (identical(this, other)) return true;
-    return other is CachedTrack && other.id == id && other.sourceId == sourceId;
+    return other is CachedTrack &&
+        other.id == id &&
+        other.sourceId == sourceId &&
+        other.sourceType == sourceType &&
+        other.title == title &&
+        other.artist == artist &&
+        other.album == album &&
+        other.duration == duration &&
+        other.coverUrl == coverUrl &&
+        other.bvid == bvid &&
+        other.localPath == localPath &&
+        other.isDownloaded == isDownloaded &&
+        other.onlineStatus == onlineStatus &&
+        other.lastOnlineCheckAt == lastOnlineCheckAt &&
+        other.isFavorite == isFavorite &&
+        other.localPlayCount == localPlayCount &&
+        other.lastPlayedAt == lastPlayedAt &&
+        other.updatedAt == updatedAt;
   }
 
   @override
-  int get hashCode => Object.hash(id, sourceId);
+  int get hashCode => Object.hash(
+    id,
+    sourceId,
+    sourceType,
+    title,
+    artist,
+    album,
+    duration,
+    coverUrl,
+    bvid,
+    localPath,
+    isDownloaded,
+    onlineStatus,
+    lastOnlineCheckAt,
+    isFavorite,
+    localPlayCount,
+    lastPlayedAt,
+    updatedAt,
+  );
 }

@@ -89,6 +89,15 @@ class AndroidMediaScanner implements MediaScannerPlatform {
       );
     }
 
+    // 预加载已有路径集合，避免逐曲目查询数据库（N+1）
+    final existingPaths = <String>{};
+    if (skipExisting) {
+      final existingAudios = await _repository.getAllLocalMusic();
+      for (final audio in existingAudios) {
+        existingPaths.add(audio.filePath);
+      }
+    }
+
     final addedAudios = <LocalAudio>[];
     int skippedCount = 0;
     int filteredCount = 0;
@@ -115,12 +124,9 @@ class AndroidMediaScanner implements MediaScannerPlatform {
         continue;
       }
 
-      if (skipExisting) {
-        final exists = await _repository.isFileImported(filePath);
-        if (exists) {
-          skippedCount++;
-          continue;
-        }
+      if (skipExisting && existingPaths.contains(filePath)) {
+        skippedCount++;
+        continue;
       }
 
       Uint8List? artwork;
@@ -139,6 +145,7 @@ class AndroidMediaScanner implements MediaScannerPlatform {
 
       try {
         await _repository.addLocalMusic(localAudio);
+        existingPaths.add(filePath);
         addedAudios.add(localAudio);
         AppLogger.debug('AndroidMediaScanner', '添加: ${localAudio.title}');
       } catch (e) {

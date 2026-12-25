@@ -11,8 +11,7 @@ import 'presentation/widgets/common/network_status_listener.dart';
 import 'services/download_integrity_service.dart';
 import 'services/background_audio_service.dart';
 import 'presentation/viewmodels/player/playback_viewmodel.dart';
-import 'data/database/app_database.dart';
-import 'data/database/track_dao.dart';
+import 'data/repositories/repository_providers.dart';
 
 /// App 入口，由 ProviderScope 包裹
 class App extends ConsumerStatefulWidget {
@@ -28,6 +27,7 @@ class App extends ConsumerStatefulWidget {
 
 class _AppState extends ConsumerState<App> {
   DownloadIntegrityService? _downloadIntegrityService;
+  DateTime? _lastPositionEventAt;
 
   @override
   void initState() {
@@ -36,7 +36,7 @@ class _AppState extends ConsumerState<App> {
     // Web 平台不支持本地文件系统下载目录校验，跳过避免启动报错。
     if (!kIsWeb) {
       _downloadIntegrityService = DownloadIntegrityService(
-        TrackDao(AppDatabase.instance),
+        ref.read(trackDaoProvider),
       );
       _downloadIntegrityService!.start();
       AppLogger.info('App', 'DownloadIntegrityService 已启动');
@@ -53,7 +53,23 @@ class _AppState extends ConsumerState<App> {
   Widget build(BuildContext context) {
     final themeMode = ref.watch(themeViewModelProvider);
     final background = ref.watch(backgroundAudioServiceProvider);
-    // 只同步整秒进度，系统通知更新不触发 App 或播放器 UI 重建。
+
+    void syncBackgroundState(PlaybackState fullState) {
+      _lastPositionEventAt = DateTime.now();
+      background.update({
+        'hasContent': fullState.currentPlayable != null,
+        'title': fullState.title,
+        'artist': fullState.artist,
+        'album': fullState.albumTitle,
+        'playing': fullState.isPlaying,
+        'loading': fullState.isLoading,
+        'position': fullState.position.inMilliseconds,
+        'duration': fullState.duration?.inMilliseconds ?? 0,
+        'speed': fullState.speed,
+      });
+    }
+
+    // 仅在离散播放状态变化时同步系统通知，避免每秒刷屏触发原生服务更新。
     ref.listen(
       playbackViewModelProvider.select(
         (s) => (
@@ -63,24 +79,40 @@ class _AppState extends ConsumerState<App> {
           album: s.albumTitle,
           playing: s.isPlaying,
           loading: s.isLoading,
-          position: s.position.inSeconds,
           duration: s.duration?.inMilliseconds ?? 0,
           speed: s.speed,
           error: s.errorMessage,
         ),
       ),
-      (_, state) {
-        background.update({
-          'hasContent': state.id != null,
-          'title': state.title,
-          'artist': state.artist,
-          'album': state.album,
-          'playing': state.playing,
-          'loading': state.loading,
-          'position': state.position * 1000,
-          'duration': state.duration,
-          'speed': state.speed,
-        });
+      (_, _) {
+        syncBackgroundState(ref.read(playbackViewModelProvider));
+      },
+    );
+
+    // 仅在播放进度发生超过 2 秒的跳转（如手动拖动进度条或断点恢复）时同步位置。
+    ref.listen(
+      playbackViewModelProvider.select(
+        (s) =>
+            (id: s.currentPlayable?.id, positionMs: s.position.inMilliseconds),
+      ),
+      (previous, next) {
+        final now = DateTime.now();
+        final lastAt = _lastPositionEventAt;
+        _lastPositionEventAt = now;
+        if (previous == null || next.id == null || previous.id != next.id) {
+          return;
+        }
+        final fullState = ref.read(playbackViewModelProvider);
+        final elapsedMs = lastAt != null
+            ? now.difference(lastAt).inMilliseconds
+            : 0;
+        final expectedDeltaMs = fullState.isPlaying
+            ? (elapsedMs * fullState.speed).round()
+            : 0;
+        final actualDeltaMs = next.positionMs - previous.positionMs;
+        if ((actualDeltaMs - expectedDeltaMs).abs() > 2000) {
+          syncBackgroundState(fullState);
+        }
       },
     );
 

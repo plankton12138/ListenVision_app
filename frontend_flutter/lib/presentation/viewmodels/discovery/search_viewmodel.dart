@@ -4,11 +4,14 @@ import 'package:dio/dio.dart';
 import 'package:freezed_annotation/freezed_annotation.dart';
 import 'package:riverpod_annotation/riverpod_annotation.dart';
 
-import '../../../core/state/state_utils.dart';
+import '../../../core/constants/storage_constants.dart';
 import '../../../core/errors/exceptions.dart';
+import '../../../core/state/state_utils.dart';
+import '../../../core/storage/shared_storage_service.dart';
 import '../../../core/utils/app_logger.dart';
-import '../../../models/search_suggestion.dart';
+import '../../../data/repositories/repository_providers.dart';
 import '../../../models/audio.dart';
+import '../../../models/search_suggestion.dart';
 import '../../../services/bilibili_api_service.dart';
 
 part 'search_viewmodel.freezed.dart';
@@ -69,7 +72,11 @@ class SearchResultItem {
 /// 直接调用 B站 API，搜索历史本地存储。
 @Riverpod(keepAlive: true)
 class SearchViewModel extends _$SearchViewModel {
+  static const int _maxHistoryCount = 20;
+
   late BilibiliApiService _api;
+  late SharedStorageService _storage;
+  List<String> _searchHistory = [];
   int _searchId = 0;
   int _suggestionId = 0;
   CancelToken? _searchToken;
@@ -82,11 +89,53 @@ class SearchViewModel extends _$SearchViewModel {
   @override
   Future<SearchState> build() async {
     _api = ref.watch(bilibiliApiServiceProvider);
+    _storage = ref.watch(sharedStorageServiceProvider);
+    _searchHistory = _loadSearchHistory();
     ref.onDispose(() {
       _cancelSearch();
       _cancelSuggestions();
     });
-    return const SearchState.idle();
+    return SearchState.idle(
+      searchHistory: List<String>.unmodifiable(_searchHistory),
+    );
+  }
+
+  List<String> _loadSearchHistory() {
+    if (!_storage.isInitialized) return [];
+    try {
+      final raw = _storage.getJsonList(StorageKeys.searchHistory);
+      if (raw == null) return [];
+      final seen = <String>{};
+      final items = <String>[];
+      for (final entry in raw) {
+        if (entry is String) {
+          final trimmed = entry.trim();
+          if (trimmed.isNotEmpty && seen.add(trimmed)) {
+            items.add(trimmed);
+            if (items.length >= _maxHistoryCount) break;
+          }
+        }
+      }
+      return items;
+    } catch (e) {
+      AppLogger.error('SearchViewModel', '加载搜索历史失败: $e');
+      return [];
+    }
+  }
+
+  void _recordSearchQuery(String query) {
+    final updated = <String>[
+      query,
+      ..._searchHistory.where((item) => item != query),
+    ];
+    if (updated.length > _maxHistoryCount) {
+      _searchHistory = updated.sublist(0, _maxHistoryCount);
+    } else {
+      _searchHistory = updated;
+    }
+    if (_storage.isInitialized) {
+      unawaited(_storage.setJsonList(StorageKeys.searchHistory, _searchHistory));
+    }
   }
 
   void _cancelSearch() {
@@ -126,8 +175,15 @@ class SearchViewModel extends _$SearchViewModel {
     if (!ref.mounted) return false;
     final query = keyword.trim();
     if (query.isEmpty) {
-      state = const AsyncData(SearchState.idle());
+      state = AsyncData(
+        SearchState.idle(
+          searchHistory: List<String>.unmodifiable(_searchHistory),
+        ),
+      );
       return false;
+    }
+    if (page == 1) {
+      _recordSearchQuery(query);
     }
     final id = _searchId;
     final token = _searchToken = CancelToken();
@@ -260,20 +316,33 @@ class SearchViewModel extends _$SearchViewModel {
   void clearSearchResults() {
     _cancelSearch();
     _cancelSuggestions();
-    if (ref.mounted) state = const AsyncData(SearchState.idle());
+    if (ref.mounted) {
+      state = AsyncData(
+        SearchState.idle(
+          searchHistory: List<String>.unmodifiable(_searchHistory),
+        ),
+      );
+    }
   }
 
   Future<void> clearSearchHistory() async {
+    _searchHistory = [];
+    if (_storage.isInitialized) {
+      await _storage.remove(StorageKeys.searchHistory);
+    }
+    if (!ref.mounted) return;
     _updateIdleState(searchHistory: const []);
   }
 
   void removeFromHistory(String keyword) {
-    final current = state.valueOrNull;
-    if (current is SearchStateIdle) {
-      _updateIdleState(
-        searchHistory: [...current.searchHistory]..remove(keyword),
-      );
+    _searchHistory = _searchHistory.where((item) => item != keyword).toList();
+    if (_storage.isInitialized) {
+      unawaited(_storage.setJsonList(StorageKeys.searchHistory, _searchHistory));
     }
+    if (!ref.mounted) return;
+    _updateIdleState(
+      searchHistory: List<String>.unmodifiable(_searchHistory),
+    );
   }
 
   void clearError() {

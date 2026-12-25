@@ -92,8 +92,10 @@ class DownloadTaskDao {
     int? trackId,
     String? originalUrl,
     String? bvid,
+    int? cid,
     String? title,
     String? artist,
+    String? albumTitle,
     String? coverUrl,
   }) async {
     final task = DownloadTask(
@@ -102,8 +104,10 @@ class DownloadTaskDao {
       trackId: trackId,
       originalUrl: originalUrl,
       bvid: bvid,
+      cid: cid,
       title: title,
       artist: artist,
+      albumTitle: albumTitle,
       coverUrl: coverUrl,
       status: DownloadStatus.pending,
       createdAt: DateTime.now(),
@@ -121,11 +125,26 @@ class DownloadTaskDao {
     return DownloadTask.fromMap(map);
   }
 
-  /// 根据 BVID 获取下载任务
-  Future<DownloadTask?> getByBvid(String bvid) async {
-    final map = await _db.getDownloadTaskByBvid(bvid);
-    if (map == null) return null;
-    return DownloadTask.fromMap(map);
+  /// 根据 BVID（及可选分 P cid）获取最新一条下载任务
+  Future<DownloadTask?> getByBvid(String bvid, {int? cid}) async {
+    final db = await _db.database;
+    final maps = cid != null
+        ? await db.query(
+            'download_tasks',
+            where: 'bvid = ? AND cid = ?',
+            whereArgs: [bvid, cid],
+            orderBy: 'id DESC',
+            limit: 1,
+          )
+        : await db.query(
+            'download_tasks',
+            where: 'bvid = ?',
+            whereArgs: [bvid],
+            orderBy: 'id DESC',
+            limit: 1,
+          );
+    if (maps.isEmpty) return null;
+    return DownloadTask.fromMap(maps.first);
   }
 
   /// 获取所有下载任务
@@ -165,55 +184,70 @@ class DownloadTaskDao {
     return await getByStatus(DownloadStatus.failed);
   }
 
-  /// 获取未完成的任务（pending + paused + downloading）
+  /// 获取未完成的任务（pending + paused + downloading + stalled）
   ///
-  /// 用于应用重启后恢复任务。包括：
-  /// - pending: 等待中的任务
-  /// - paused: 暂停的任务（如果有临时文件可以恢复）
-  /// - downloading: 下载中的任务（崩溃恢复）
+  /// 用于应用重启后恢复任务。
   Future<List<DownloadTask>> getIncomplete() async {
-    final all = await getAll();
-    return all.where((t) =>
-      t.status == DownloadStatus.pending ||
-      t.status == DownloadStatus.paused ||
-      t.status == DownloadStatus.downloading ||
-      t.status == DownloadStatus.stalled
-    ).toList();
+    final db = await _db.database;
+    final maps = await db.query(
+      'download_tasks',
+      where: 'status IN (?, ?, ?, ?)',
+      whereArgs: [
+        DownloadStatus.pending.value,
+        DownloadStatus.paused.value,
+        DownloadStatus.downloading.value,
+        DownloadStatus.stalled.value,
+      ],
+      orderBy: 'created_at DESC',
+    );
+    return maps.map((m) => DownloadTask.fromMap(m)).toList();
   }
 
   /// 根据 savePath 获取任务（用于临时文件清理）
   Future<DownloadTask?> getBySavePath(String savePath) async {
-    final all = await getAll();
-    for (final task in all) {
-      if (task.savePath == savePath) {
-        return task;
-      }
-    }
-    return null;
+    final db = await _db.database;
+    final maps = await db.query(
+      'download_tasks',
+      where: 'save_path = ?',
+      whereArgs: [savePath],
+      orderBy: 'id DESC',
+      limit: 1,
+    );
+    if (maps.isEmpty) return null;
+    return DownloadTask.fromMap(maps.first);
   }
 
   /// 获取活跃的任务（pending 或 downloading）
   Future<List<DownloadTask>> getActive() async {
-    final all = await getAll();
-    return all.where((t) => t.isActive).toList();
+    final db = await _db.database;
+    final maps = await db.query(
+      'download_tasks',
+      where: 'status IN (?, ?)',
+      whereArgs: [
+        DownloadStatus.pending.value,
+        DownloadStatus.downloading.value,
+      ],
+      orderBy: 'created_at DESC',
+    );
+    return maps.map((m) => DownloadTask.fromMap(m)).toList();
   }
 
   /// 检查是否存在指定 BVID 的任务
-  Future<bool> exists(String bvid) async {
-    final task = await getByBvid(bvid);
+  Future<bool> exists(String bvid, {int? cid}) async {
+    final task = await getByBvid(bvid, cid: cid);
     return task != null;
   }
 
   /// 检查是否已有活跃任务
-  Future<bool> hasActiveTask(String bvid) async {
-    final task = await getByBvid(bvid);
+  Future<bool> hasActiveTask(String bvid, {int? cid}) async {
+    final task = await getByBvid(bvid, cid: cid);
     if (task == null) return false;
     return task.isActive;
   }
 
   /// 检查是否已完成
-  Future<bool> isCompleted(String bvid) async {
-    final task = await getByBvid(bvid);
+  Future<bool> isCompleted(String bvid, {int? cid}) async {
+    final task = await getByBvid(bvid, cid: cid);
     return task?.isCompleted ?? false;
   }
 
@@ -239,15 +273,28 @@ class DownloadTaskDao {
     await _db.updateDownloadProgress(id, downloadedBytes, totalBytes);
   }
 
-  /// 更新进度百分比（便捷方法）
+  /// 更新进度百分比及进度时间戳
   ///
-  /// [percent] 进度百分比 (0-100)
-  /// 注意：此方法不更新字节数，因为实际文件大小在下载开始时未知
+  /// [percent] 进度百分比 (0-100)。
+  /// 当数据库已记录 `total_bytes > 0` 时按比例同步 `downloaded_bytes`，
+  /// 否则保留原字节数（避免制造错误的 `xB/100B`），同时刷新 `last_progress_at` 与 `updated_at`。
   Future<void> updateProgressPercent(int id, int percent) async {
-    // 只更新进度时间戳，不更新字节数（避免显示错误的 ..B/100B）
-    await _db.updateDownloadTask(id, {
-      'last_progress_at': DateTime.now().toIso8601String(),
-    });
+    final clamped = percent.clamp(0, 100);
+    final now = DateTime.now().toIso8601String();
+    final db = await _db.database;
+    await db.rawUpdate(
+      '''
+      UPDATE download_tasks
+      SET downloaded_bytes = CASE
+            WHEN total_bytes > 0 THEN CAST(total_bytes * ? / 100 AS INTEGER)
+            ELSE downloaded_bytes
+          END,
+          last_progress_at = ?,
+          updated_at = ?
+      WHERE id = ?
+      ''',
+      [clamped, now, now, id],
+    );
   }
 
   /// 更新状态（带强制验证）
@@ -258,8 +305,10 @@ class DownloadTaskDao {
     final current = await getById(id);
     if (current != null) {
       if (!_isValidTransition(current.status, status)) {
-        AppLogger.error('DownloadTaskDao',
-          '非法状态转换: ${current.status} -> $status, 任务ID: $id');
+        AppLogger.error(
+          'DownloadTaskDao',
+          '非法状态转换: ${current.status} -> $status, 任务ID: $id',
+        );
         throw InvalidStateTransitionError(current.status, status);
       }
     }
@@ -318,8 +367,10 @@ class DownloadTaskDao {
     // 验证状态转换
     if (current != null) {
       if (!_isValidTransition(current.status, DownloadStatus.failed)) {
-        AppLogger.warn('DownloadTaskDao',
-          '无法将状态 ${current.status} 转换为 failed，任务ID: $id');
+        AppLogger.warn(
+          'DownloadTaskDao',
+          '无法将状态 ${current.status} 转换为 failed，任务ID: $id',
+        );
         return;
       }
     }
@@ -331,8 +382,22 @@ class DownloadTaskDao {
     });
   }
 
-  /// 标记为卡死
+  /// 标记为卡死（幂等 + 状态机校验，仅允许从 downloading 转换）
   Future<void> markAsStalled(int id, {String? reason}) async {
+    final current = await getById(id);
+    if (current == null) return;
+    if (current.status == DownloadStatus.stalled) {
+      await _db.updateDownloadTask(id, {'last_error': reason});
+      return;
+    }
+    if (!_isValidTransition(current.status, DownloadStatus.stalled)) {
+      AppLogger.warn(
+        'DownloadTaskDao',
+        '无法将状态 ${current.status} 转换为 stalled，任务ID: $id',
+      );
+      return;
+    }
+
     await _db.updateDownloadTask(id, {
       'status': DownloadStatus.stalled.value,
       'last_error': reason,
@@ -376,15 +441,27 @@ class DownloadTaskDao {
     });
   }
 
-  /// 递增重试次数
+  /// 原子递增重试次数并刷新 updated_at
   Future<int> incrementRetry(int id) async {
     final db = await _db.database;
+    final now = DateTime.now().toIso8601String();
     await db.rawUpdate(
-      'UPDATE download_tasks SET retry_count = retry_count + 1 WHERE id = ?',
-      [id],
+      '''
+      UPDATE download_tasks
+      SET retry_count = COALESCE(retry_count, 0) + 1,
+          updated_at = ?
+      WHERE id = ?
+      ''',
+      [now, id],
     );
-    final updated = await getById(id);
-    return updated?.retryCount ?? 0;
+    final rows = await db.query(
+      'download_tasks',
+      columns: ['retry_count'],
+      where: 'id = ?',
+      whereArgs: [id],
+      limit: 1,
+    );
+    return rows.isNotEmpty ? (rows.first['retry_count'] as int? ?? 0) : 0;
   }
 
   /// 设置是否为用户暂停
@@ -455,6 +532,7 @@ class DownloadTaskDao {
     if (resumeToken != null) {
       data['resume_token'] = resumeToken;
     }
+    if (data.isEmpty) return;
     await _db.updateDownloadTask(id, data);
   }
 
@@ -489,11 +567,21 @@ class DownloadTaskDao {
     AppLogger.info('DownloadTaskDao', '删除任务: $id');
   }
 
-  /// 根据 BVID 删除
-  Future<void> deleteByBvid(String bvid) async {
-    final task = await getByBvid(bvid);
-    if (task?.id != null) {
-      await delete(task!.id!);
+  /// 根据 BVID（及可选分 P cid）删除任务
+  Future<void> deleteByBvid(String bvid, {int? cid}) async {
+    final db = await _db.database;
+    if (cid != null) {
+      await db.delete(
+        'download_tasks',
+        where: 'bvid = ? AND cid = ?',
+        whereArgs: [bvid, cid],
+      );
+    } else {
+      await db.delete(
+        'download_tasks',
+        where: 'bvid = ?',
+        whereArgs: [bvid],
+      );
     }
   }
 
@@ -503,14 +591,10 @@ class DownloadTaskDao {
     AppLogger.info('DownloadTaskDao', '清空已完成任务');
   }
 
-  /// 清空所有任务（谨慎使用）
+  /// 清空所有任务（单条 SQL DELETE）
   Future<void> clearAll() async {
-    final tasks = await getAll();
-    for (final task in tasks) {
-      if (task.id != null) {
-        await delete(task.id!);
-      }
-    }
+    final db = await _db.database;
+    await db.delete('download_tasks');
     AppLogger.info('DownloadTaskDao', '清空所有任务');
   }
 
@@ -550,19 +634,23 @@ class DownloadTaskDao {
     return stats['download_tasks'] ?? 0;
   }
 
-  /// 获取各状态数量统计
+  /// 获取各状态数量统计（SQL GROUP BY）
   Future<Map<DownloadStatus, int>> getStatusCounts() async {
-    final all = await getAll();
-    final counts = <DownloadStatus, int>{};
-    
-    for (final status in DownloadStatus.values) {
-      counts[status] = 0;
+    final db = await _db.database;
+    final rows = await db.rawQuery(
+      'SELECT status, COUNT(*) AS count FROM download_tasks GROUP BY status',
+    );
+    final counts = <DownloadStatus, int>{
+      for (final status in DownloadStatus.values) status: 0,
+    };
+
+    for (final row in rows) {
+      final status = DownloadStatusExtension.fromString(
+        row['status'] as String?,
+      );
+      counts[status] = (counts[status] ?? 0) + (row['count'] as int? ?? 0);
     }
-    
-    for (final task in all) {
-      counts[task.status] = (counts[task.status] ?? 0) + 1;
-    }
-    
+
     return counts;
   }
 

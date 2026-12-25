@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/utils/app_logger.dart';
+import '../../../core/utils/image_helper.dart';
 import '../../../models/history_group.dart';
 import '../../../models/play_history.dart';
 import '../../../models/queue_source.dart';
@@ -140,13 +141,25 @@ class HistoryTabView extends ConsumerWidget {
     // 将 PlayHistory.audio 转换为 PlayableAudio
     final audio = item.audio;
     final playable = OnlinePlayable.fromAudio(audio, null);
+    final hasCover = audio.coverUrl != null && audio.coverUrl!.isNotEmpty;
 
     return ListTile(
-      leading: CircleAvatar(
-        backgroundImage: audio.coverUrl != null
-            ? NetworkImage(audio.coverUrl!)
-            : null,
-        child: audio.coverUrl == null ? const Icon(Icons.music_note) : null,
+      leading: ClipOval(
+        child: SizedBox(
+          width: 40,
+          height: 40,
+          child: hasCover
+              ? ImageHelper.cachedNetworkImage(
+                  audio.coverUrl!,
+                  width: 40,
+                  height: 40,
+                  fit: BoxFit.cover,
+                  errorWidget: const CircleAvatar(
+                    child: Icon(Icons.music_note),
+                  ),
+                )
+              : const CircleAvatar(child: Icon(Icons.music_note)),
+        ),
       ),
       title: Text(audio.title),
       subtitle: Text(audio.artist ?? '未知艺术家'),
@@ -154,22 +167,30 @@ class HistoryTabView extends ConsumerWidget {
         icon: const Icon(Icons.add_circle_outline),
         tooltip: '添加到下一首',
         onPressed: () {
-          AppLogger.logButtonClick('添加到下一首', 'HistoryTabView',
-            parameters: {'title': audio.title});
+          AppLogger.logButtonClick(
+            '添加到下一首',
+            'HistoryTabView',
+            parameters: {'title': audio.title},
+          );
           ref.read(queueViewModelProvider.notifier).insertNext(playable);
-          ScaffoldMessenger.of(context).showSnackBar(
+          ScaffoldMessenger.maybeOf(context)?.showSnackBar(
             SnackBar(content: Text('已添加到下一首: ${audio.title}')),
           );
         },
       ),
       onTap: () async {
-        AppLogger.logButtonClick('播放历史项', 'HistoryTabView',
-          parameters: {'title': audio.title});
+        AppLogger.logButtonClick(
+          '播放历史项',
+          'HistoryTabView',
+          parameters: {'title': audio.title},
+        );
 
         // 检测是否为本地音频（通过 local_ 前缀ID和 localPath）
         if (audio.id.startsWith('local_') && audio.localPath != null) {
           final file = File(audio.localPath!);
-          if (await file.exists()) {
+          final exists = await file.exists();
+          if (!context.mounted) return;
+          if (exists) {
             // 创建 LocalPlayable 并使用本地播放路径
             final localAudio = LocalAudio(
               filePath: audio.localPath!,
@@ -179,46 +200,47 @@ class HistoryTabView extends ConsumerWidget {
             );
             final localPlayable = LocalPlayable(localAudio);
 
-            ref.read(queueViewModelProvider.notifier).setQueueFromPlaylist(
+            await ref.read(queueViewModelProvider.notifier).setQueueFromPlaylist(
               [localPlayable],
               QueueSource.manual(),
               initialIndex: 0,
             );
+            if (!context.mounted) return;
             // 使用 PlaybackViewModel 播放
-            ref.read(playbackViewModelProvider.notifier).play(localPlayable, index: 0);
+            ref
+                .read(playbackViewModelProvider.notifier)
+                .play(localPlayable, index: 0);
           } else {
             // 文件不存在，显示提示并提供移除选项
-            if (context.mounted) {
-              ScaffoldMessenger.of(context).showSnackBar(
-                SnackBar(
-                  content: Text('本地文件已删除或移动: ${audio.title}'),
-                  action: SnackBarAction(
-                    label: '移除',
-                    onPressed: () {
-                      // 从历史中移除该项
-                      ref.read(historyViewModelProvider.notifier).removeHistoryById(item.id);
-                    },
-                  ),
-                ),
-              );
-            }
-          }
-        } else if (audio.id.startsWith('local_') && audio.localPath == null) {
-          // 旧版本历史记录，没有保存 localPath
-          if (context.mounted) {
-            ScaffoldMessenger.of(context).showSnackBar(
+            ScaffoldMessenger.maybeOf(context)?.showSnackBar(
               SnackBar(
-                content: Text('无法播放旧版本记录的本地音频: ${audio.title}\n请重新导入并播放该文件'),
+                content: Text('本地文件已删除或移动: ${audio.title}'),
+                action: SnackBarAction(
+                  label: '移除',
+                  onPressed: () {
+                    ref
+                        .read(historyViewModelProvider.notifier)
+                        .removeHistoryById(item.id);
+                  },
+                ),
               ),
             );
           }
+        } else if (audio.id.startsWith('local_') && audio.localPath == null) {
+          // 旧版本历史记录，没有保存 localPath
+          ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+            SnackBar(
+              content: Text('无法播放旧版本记录的本地音频: ${audio.title}\n请重新导入并播放该文件'),
+            ),
+          );
         } else {
           // 在线音频，使用原有逻辑
-          ref.read(queueViewModelProvider.notifier).setQueueFromPlaylist(
+          await ref.read(queueViewModelProvider.notifier).setQueueFromPlaylist(
             [playable],
             QueueSource.manual(),
             initialIndex: 0,
           );
+          if (!context.mounted) return;
           // 使用 PlaybackViewModel 播放
           ref.read(playbackViewModelProvider.notifier).play(playable, index: 0);
         }

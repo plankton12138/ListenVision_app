@@ -1,18 +1,19 @@
-import 'package:listenvision/core/utils/permission_helper.dart';
-import 'package:listenvision/core/utils/image_helper.dart';
 import 'dart:io';
 
+import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:listenvision/core/storage/shared_storage_service.dart';
 import 'package:listenvision/core/utils/app_logger.dart';
+import 'package:listenvision/core/utils/image_helper.dart';
+import 'package:listenvision/core/utils/local_track_id.dart';
+import 'package:listenvision/core/utils/permission_helper.dart';
 import 'package:listenvision/models/audio.dart';
 import 'package:listenvision/models/download_task.dart';
 import 'package:listenvision/models/online_playable.dart';
 import 'package:listenvision/models/playlist.dart';
 import 'package:listenvision/presentation/providers.dart';
-import 'package:listenvision/presentation/widgets/common/snackbar_helper.dart';
 import 'package:listenvision/presentation/viewmodels/system/download_viewmodel.dart';
-import 'package:flutter/material.dart';
-import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:listenvision/presentation/widgets/common/snackbar_helper.dart';
 import 'package:path/path.dart' as path;
 import 'package:path_provider/path_provider.dart';
 import 'package:url_launcher/url_launcher.dart';
@@ -91,19 +92,24 @@ class AudioActionMenu extends ConsumerWidget {
     );
   }
 
+  String get _pureBvid => bvid.startsWith('local_') ? bvid : extractBvid(bvid);
+
   @override
   Widget build(BuildContext context, WidgetRef ref) {
+    final pureBvid = _pureBvid;
     final downloadState = ref.watch(downloadViewModelProvider);
     // 收藏状态由 FavoriteTracksNotifier 管理
-    final favoriteTracksAsync = ref.watch(favoriteTracksProvider);
-    final isFavorited =
-        favoriteTracksAsync.whenOrNull(data: (ids) => ids.contains(bvid)) ??
-        false;
+    final isFavorited = ref.watch(
+      favoriteTracksProvider.select(
+        (async) =>
+            async.whenOrNull(data: (ids) => ids.contains(pureBvid)) ?? false,
+      ),
+    );
     // 获取当前 bvid 的下载任务
     final downloadTask = downloadState.whenOrNull(
       data: (state) {
         try {
-          return state.downloads.firstWhere((task) => task.bvid == bvid);
+          return state.downloads.firstWhere((task) => task.bvid == pureBvid);
         } catch (_) {
           return null;
         }
@@ -195,26 +201,14 @@ class AudioActionMenu extends ConsumerWidget {
               ),
               title: Text(isFavorited ? '取消收藏' : '收藏'),
               onTap: () async {
+                final pureBvid = _pureBvid;
                 try {
-                  AppLogger.info('AudioActionMenu', '切换收藏: $bvid');
-
-                  // 确保 Track 记录存在
-                  final trackDao = ref.read(trackDaoProvider);
-                  var track = await trackDao.getBySourceId(bvid);
-                  track ??= await trackDao.saveFromAudio(
-                    Audio(
-                      id: bvid,
-                      title: title.isNotEmpty ? title : '未知标题',
-                      artist: artist,
-                      duration: duration,
-                      coverUrl: coverUrl,
-                    ),
-                  );
+                  AppLogger.info('AudioActionMenu', '切换收藏: $pureBvid');
 
                   await ref
                       .read(favoriteTracksProvider.notifier)
                       .toggle(
-                        bvid,
+                        pureBvid,
                         title: title,
                         artist: artist,
                         duration: duration,
@@ -226,7 +220,7 @@ class AudioActionMenu extends ConsumerWidget {
               },
             ),
 
-          // 加入歌单（仅登录用户可见）
+          // 加入歌单
           if (showAddToPlaylist)
             ListTile(
               leading: const Icon(Icons.playlist_add),
@@ -277,7 +271,7 @@ class AudioActionMenu extends ConsumerWidget {
       context: context,
       isScrollControlled: true,
       builder: (context) => _PlaylistSelectorContent(
-        bvid: bvid,
+        bvid: _pureBvid,
         title: title,
         artist: artist,
         coverUrl: coverUrl,
@@ -288,7 +282,8 @@ class AudioActionMenu extends ConsumerWidget {
 
   /// 在浏览器中打开
   void _openInBrowser(BuildContext context) async {
-    final url = 'https://www.bilibili.com/video/$bvid';
+    final pureBvid = _pureBvid;
+    final url = 'https://www.bilibili.com/video/$pureBvid';
     AppLogger.info('AudioActionMenu', '在浏览器中打开: $url');
 
     final uri = Uri.parse(url);
@@ -299,10 +294,11 @@ class AudioActionMenu extends ConsumerWidget {
 
   /// 添加到下一首播放
   void _handleInsertNext(BuildContext context, WidgetRef ref) {
-    AppLogger.info('AudioActionMenu', '添加到下一首播放: $bvid');
+    final pureBvid = _pureBvid;
+    AppLogger.info('AudioActionMenu', '添加到下一首播放: $pureBvid');
 
     final audio = Audio(
-      id: bvid,
+      id: pureBvid,
       title: title,
       artist: artist,
       coverUrl: coverUrl,
@@ -310,23 +306,15 @@ class AudioActionMenu extends ConsumerWidget {
     );
 
     final playable = OnlinePlayable.withProxyUrl(audio);
+    final messenger = ScaffoldMessenger.maybeOf(context);
 
     ref.read(queueViewModelProvider.notifier).insertNext(playable);
 
     Navigator.pop(context);
-    _showSnackBar(context, '已添加到下一首播放', Colors.green);
-  }
-
-  /// 显示提示消息
-  void _showSnackBar(
-    BuildContext context,
-    String message,
-    Color backgroundColor,
-  ) {
-    ScaffoldMessenger.of(context).showSnackBar(
+    messenger?.showSnackBar(
       SnackBar(
-        content: Text(message),
-        backgroundColor: backgroundColor.withAlpha(200),
+        content: const Text('已添加到下一首播放', style: TextStyle(color: Colors.white)),
+        backgroundColor: Colors.green.withAlpha(200),
         duration: const Duration(seconds: 2),
       ),
     );
@@ -450,7 +438,8 @@ class AudioActionMenu extends ConsumerWidget {
 
     // 开始下载（bottom sheet 保持打开，用户可以看到状态变化）
     try {
-      AppLogger.info('AudioActionMenu', '下载音频: $bvid');
+      final pureBvid = _pureBvid;
+      AppLogger.info('AudioActionMenu', '下载音频: $pureBvid');
 
       final downloadNotifier = ref.read(downloadViewModelProvider.notifier);
       final downloadDir = await _getDownloadDirectory();
@@ -459,7 +448,7 @@ class AudioActionMenu extends ConsumerWidget {
       final savePath = '$downloadDir$sanitizedTitle.$ext';
 
       await downloadNotifier.addDownload(
-        bvid: bvid,
+        bvid: pureBvid,
         savePath: savePath,
         title: title,
         artist: artist,
@@ -626,9 +615,11 @@ class _PlaylistSelectorContentState
 
   /// 显示创建歌单对话框
   void _showCreatePlaylistDialog() {
+    _nameController.clear();
+    final messenger = ScaffoldMessenger.maybeOf(context);
     showDialog<void>(
       context: context,
-      builder: (context) => AlertDialog(
+      builder: (dialogContext) => AlertDialog(
         title: const Text('创建新歌单'),
         content: TextField(
           controller: _nameController,
@@ -640,18 +631,18 @@ class _PlaylistSelectorContentState
         ),
         actions: [
           TextButton(
-            onPressed: () => Navigator.pop(context),
+            onPressed: () => Navigator.pop(dialogContext),
             child: const Text('取消'),
           ),
           TextButton(
             onPressed: () async {
               final name = _nameController.text.trim();
               if (name.isEmpty) {
-                _showSnackBar('请输入歌单名称', Colors.orange);
+                _showSnackBarWithMessenger(messenger, '请输入歌单名称', Colors.orange);
                 return;
               }
 
-              Navigator.pop(context);
+              Navigator.pop(dialogContext);
 
               final playlistNotifier = ref.read(playlistListProvider.notifier);
               final newPlaylist = await playlistNotifier.createPlaylist(
@@ -671,13 +662,11 @@ class _PlaylistSelectorContentState
   }
 
   /// 添加到歌单
-  void _addToPlaylist(String playlistId) async {
+  Future<void> _addToPlaylist(String playlistId) async {
+    final messenger = ScaffoldMessenger.maybeOf(context);
+    final playlistNotifier = ref.read(playlistListProvider.notifier);
     try {
       AppLogger.info('AudioActionMenu', '添加到歌单: ${widget.bvid} -> $playlistId');
-
-      Navigator.pop(context);
-
-      final playlistNotifier = ref.read(playlistListProvider.notifier);
 
       final success = await playlistNotifier.addItem(
         playlistId,
@@ -689,25 +678,31 @@ class _PlaylistSelectorContentState
       );
 
       if (mounted) {
-        if (success) {
-          _showSnackBar('已添加到歌单', Colors.green);
-        } else {
-          _showSnackBar('添加失败', Colors.red);
-        }
+        Navigator.pop(context);
+      }
+
+      if (success) {
+        _showSnackBarWithMessenger(messenger, '已添加到歌单', Colors.green);
+      } else {
+        _showSnackBarWithMessenger(messenger, '添加失败', Colors.red);
       }
     } catch (e) {
       AppLogger.error('AudioActionMenu', '添加到歌单失败: $e');
       if (mounted) {
-        _showSnackBar('操作失败: $e', Colors.red);
+        Navigator.pop(context);
       }
+      _showSnackBarWithMessenger(messenger, '操作失败: $e', Colors.red);
     }
   }
 
-  /// 显示提示消息
-  void _showSnackBar(String message, Color backgroundColor) {
-    ScaffoldMessenger.of(context).showSnackBar(
+  void _showSnackBarWithMessenger(
+    ScaffoldMessengerState? messenger,
+    String message,
+    Color backgroundColor,
+  ) {
+    messenger?.showSnackBar(
       SnackBar(
-        content: Text(message),
+        content: Text(message, style: const TextStyle(color: Colors.white)),
         backgroundColor: backgroundColor.withAlpha(200),
         duration: const Duration(seconds: 2),
       ),

@@ -53,6 +53,9 @@ class DownloadSlotManager {
   ///
   /// 返回 true 表示成功占用，false 表示无可用槽位
   bool occupySlot(int taskId) {
+    if (_slots[taskId] == DownloadSlotStatus.occupied) {
+      return true;
+    }
     if (!hasAvailableSlot) {
       AppLogger.warn('DownloadSlotManager', '无可用槽位: $slotStats');
       return false;
@@ -79,12 +82,22 @@ class DownloadSlotManager {
 
   /// 恢复槽位（从 reserved 变为 occupied）
   ///
-  /// 如果任务已有 reserved 槽位，直接升级为 occupied
+  /// 如果任务已有 reserved 槽位，在不超过并发上限的前提下升级为 occupied
   /// 否则尝试获取新槽位
   ///
   /// 返回 true 表示成功恢复，false 表示槽位不足
   bool restoreSlot(int taskId) {
+    if (_slots[taskId] == DownloadSlotStatus.occupied) {
+      return true;
+    }
     if (_slots[taskId] == DownloadSlotStatus.reserved) {
+      if (!hasAvailableSlot) {
+        AppLogger.warn(
+          'DownloadSlotManager',
+          '恢复槽位失败，已达并发上限: taskId=$taskId, $slotStats',
+        );
+        return false;
+      }
       _slots[taskId] = DownloadSlotStatus.occupied;
       AppLogger.info('DownloadSlotManager', '恢复槽位: taskId=$taskId, $slotStats');
       return true;

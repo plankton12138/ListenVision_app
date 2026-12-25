@@ -1,23 +1,60 @@
-import 'package:listenvision/core/utils/image_helper.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:listenvision/core/utils/image_helper.dart';
 
 import '../../../core/utils/app_logger.dart';
-import '../../../models/queue_source.dart';
 import '../../../models/play_mode.dart';
+import '../../../models/queue_source.dart';
 import '../../viewmodels/player/queue_viewmodel.dart';
 import 'queue_item_tile.dart';
 
 /// 正在播放 Tab
 ///
 /// 显示当前播放队列，支持点击播放、删除等操作
-class QueueTabView extends ConsumerWidget {
+class QueueTabView extends ConsumerStatefulWidget {
   final ScrollController? scrollController;
 
   const QueueTabView({super.key, this.scrollController});
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  ConsumerState<QueueTabView> createState() => _QueueTabViewState();
+}
+
+class _QueueTabViewState extends ConsumerState<QueueTabView> {
+  static const double _estimatedItemHeight = 72.0;
+
+  ScrollController? _fallbackController;
+
+  ScrollController get _effectiveScrollController {
+    if (widget.scrollController != null) {
+      return widget.scrollController!;
+    }
+    return _fallbackController ??= ScrollController();
+  }
+
+  @override
+  void dispose() {
+    _fallbackController?.dispose();
+    super.dispose();
+  }
+
+  void _scrollToCurrentTrack(int currentIndex) {
+    final controller = _effectiveScrollController;
+    if (!controller.hasClients) return;
+    final maxExtent = controller.position.maxScrollExtent;
+    final targetOffset = (currentIndex * _estimatedItemHeight).clamp(
+      0.0,
+      maxExtent,
+    );
+    controller.animateTo(
+      targetOffset,
+      duration: const Duration(milliseconds: 300),
+      curve: Curves.easeOut,
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
     final queueState = ref.watch(queueViewModelProvider);
     final queue = queueState.queue;
     final tracks = queue?.tracks;
@@ -38,6 +75,7 @@ class QueueTabView extends ConsumerWidget {
 
         Expanded(
           child: ListView.builder(
+            controller: _effectiveScrollController,
             padding: const EdgeInsets.only(bottom: 100),
             itemCount: tracks!.length,
             itemBuilder: (context, index) {
@@ -131,6 +169,7 @@ class QueueTabView extends ConsumerWidget {
     QueueState queueState,
   ) {
     final theme = Theme.of(context);
+    final playMode = queueState.queue?.playMode ?? PlayMode.sequence;
 
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
@@ -155,7 +194,7 @@ class QueueTabView extends ConsumerWidget {
               AppLogger.logButtonClick(
                 '切换播放模式',
                 'QueueTabView',
-                parameters: {'currentMode': queueState.queue?.playMode.name},
+                parameters: {'currentMode': playMode.name},
               );
               ref.read(queueViewModelProvider.notifier).togglePlayMode();
             },
@@ -170,14 +209,12 @@ class QueueTabView extends ConsumerWidget {
                 mainAxisSize: MainAxisSize.min,
                 children: [
                   Text(
-                    _getPlayModeIcon(
-                      queueState.queue?.playMode ?? PlayMode.sequence,
-                    ),
+                    playMode.icon,
                     style: const TextStyle(fontSize: 14),
                   ),
                   const SizedBox(width: 4),
                   Text(
-                    queueState.queue?.playMode.displayName ?? '',
+                    playMode.displayName,
                     style: const TextStyle(fontSize: 12),
                   ),
                 ],
@@ -189,43 +226,22 @@ class QueueTabView extends ConsumerWidget {
     );
   }
 
-  /// 获取播放模式图标
-  String _getPlayModeIcon(PlayMode mode) {
-    switch (mode) {
-      case PlayMode.sequence:
-        return '🔀';
-      case PlayMode.loopAll:
-        return '🔁';
-      case PlayMode.shuffle:
-        return '🔀';
-      case PlayMode.loopOne:
-        return '🔂';
-    }
-  }
-
   /// 处理来源点击
   void _handleSourceTap(BuildContext context, QueueSource source) {
     switch (source.type) {
       case SourceType.userPlaylist:
-        // 后续可跳转到歌单详情页
         ScaffoldMessenger.of(
           context,
         ).showSnackBar(SnackBar(content: Text('即将跳转到歌单: ${source.name}')));
         break;
       case SourceType.favorites:
-        // 后续可跳转到收藏页
         ScaffoldMessenger.of(
           context,
         ).showSnackBar(const SnackBar(content: Text('即将跳转到收藏页')));
         break;
       case SourceType.history:
-        // 后续可切换到历史 Tab
-        break;
       case SourceType.search:
-        // 后续可跳转到搜索页
-        break;
       case SourceType.manual:
-        // 手动添加不跳转
         break;
     }
   }
@@ -250,6 +266,10 @@ class QueueTabView extends ConsumerWidget {
     WidgetRef ref,
     QueueState queueState,
   ) {
+    final currentIndex = queueState.queue?.currentIndex ?? -1;
+    final trackCount = queueState.queue?.tracks.length ?? 0;
+    final canLocate = currentIndex >= 0 && currentIndex < trackCount;
+
     return Container(
       padding: const EdgeInsets.all(16),
       decoration: BoxDecoration(
@@ -261,16 +281,19 @@ class QueueTabView extends ConsumerWidget {
         children: [
           // 定位按钮
           TextButton.icon(
-            onPressed: () {
-              // 后续可补充滚动到当前播放项的交互
-            },
+            onPressed: canLocate
+                ? () {
+                    AppLogger.logButtonClick('定位当前歌曲', 'QueueTabView');
+                    _scrollToCurrentTrack(currentIndex);
+                  }
+                : null,
             icon: const Icon(Icons.location_on),
             label: const Text('定位'),
           ),
           const SizedBox(width: 16),
           // 清空按钮
           TextButton.icon(
-            onPressed: queueState.queue?.tracks.isEmpty ?? true
+            onPressed: trackCount == 0
                 ? null
                 : () => _showClearConfirmDialog(context, ref),
             icon: const Icon(Icons.clear_all),

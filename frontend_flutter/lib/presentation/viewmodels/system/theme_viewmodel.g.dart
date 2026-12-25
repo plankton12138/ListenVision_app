@@ -50,7 +50,7 @@ final class ThemeViewModelProvider
   }
 }
 
-String _$themeViewModelHash() => r'0152df9cbce00c5482a057094f685a75bbcdbd6c';
+String _$themeViewModelHash() => r'12ba2e5b04d3e0dd54919cf4ef2eae825f808cfe';
 
 /// 主题 ViewModel
 ///
@@ -73,56 +73,3 @@ abstract class _$ThemeViewModel extends $Notifier<AppThemeMode> {
     element.handleCreate(ref, build);
   }
 }
-
-/// Provider 定义
-
-@ProviderFor(themeStorageService)
-final themeStorageServiceProvider = ThemeStorageServiceProvider._();
-
-/// Provider 定义
-
-final class ThemeStorageServiceProvider
-    extends
-        $FunctionalProvider<
-          SharedStorageService,
-          SharedStorageService,
-          SharedStorageService
-        >
-    with $Provider<SharedStorageService> {
-  /// Provider 定义
-  ThemeStorageServiceProvider._()
-    : super(
-        from: null,
-        argument: null,
-        retry: null,
-        name: r'themeStorageServiceProvider',
-        isAutoDispose: true,
-        dependencies: null,
-        $allTransitiveDependencies: null,
-      );
-
-  @override
-  String debugGetCreateSourceHash() => _$themeStorageServiceHash();
-
-  @$internal
-  @override
-  $ProviderElement<SharedStorageService> $createElement(
-    $ProviderPointer pointer,
-  ) => $ProviderElement(pointer);
-
-  @override
-  SharedStorageService create(Ref ref) {
-    return themeStorageService(ref);
-  }
-
-  /// {@macro riverpod.override_with_value}
-  Override overrideWithValue(SharedStorageService value) {
-    return $ProviderOverride(
-      origin: this,
-      providerOverride: $SyncValueProvider<SharedStorageService>(value),
-    );
-  }
-}
-
-String _$themeStorageServiceHash() =>
-    r'6c443fb7b086e3cd17d474979eeee6353dc00faf';

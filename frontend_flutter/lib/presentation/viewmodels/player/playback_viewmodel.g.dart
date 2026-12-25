@@ -74,7 +74,7 @@ final class PlaybackViewModelProvider
   }
 }
 
-String _$playbackViewModelHash() => r'3fbccb681c4d5f86074275022a765fb11a1c05f9';
+String _$playbackViewModelHash() => r'6a96ee1b0f35da9262b3454322d600bf362b6e14';
 
 /// 播放控制器 ViewModel
 ///

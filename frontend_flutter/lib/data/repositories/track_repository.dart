@@ -1,11 +1,12 @@
-import 'dart:async';
 import 'dart:io';
 
 import '../../core/utils/app_logger.dart';
+import '../../core/utils/local_track_id.dart';
 import '../../models/audio.dart';
 import '../../models/cached_track.dart';
 import '../../models/local_audio.dart';
 import '../../services/bilibili_api_service.dart';
+import '../../services/bilibili_headers.dart';
 import '../database/app_database.dart';
 import '../database/download_task_dao.dart';
 import '../database/track_dao.dart';
@@ -16,26 +17,21 @@ import '../database/track_dao.dart';
 /// 1. 所有读取操作优先查询本地数据库
 /// 2. 本地没有数据时，从网络获取并缓存到本地
 class TrackRepository {
+  final AppDatabase _db;
   final TrackDao _trackDao;
   final DownloadTaskDao _downloadTaskDao;
   final BilibiliApiService _bilibiliApi;
 
-  // 用于通知下载进度的事件流
-  final _downloadProgressController =
-      StreamController<DownloadProgressEvent>.broadcast();
-
   TrackRepository({
+    AppDatabase? db,
     TrackDao? trackDao,
     DownloadTaskDao? downloadTaskDao,
     BilibiliApiService? bilibiliApi,
-  }) : _trackDao = trackDao ?? TrackDao(AppDatabase.instance),
+  }) : _db = db ?? trackDao?.appDatabase ?? AppDatabase.instance,
+       _trackDao = trackDao ?? TrackDao(db ?? AppDatabase.instance),
        _downloadTaskDao =
-           downloadTaskDao ?? DownloadTaskDao(AppDatabase.instance),
+           downloadTaskDao ?? DownloadTaskDao(db ?? AppDatabase.instance),
        _bilibiliApi = bilibiliApi ?? BilibiliApiService();
-
-  /// 下载进度事件流
-  Stream<DownloadProgressEvent> get downloadProgressStream =>
-      _downloadProgressController.stream;
 
   // ==================== 核心查询方法 ====================
 
@@ -55,8 +51,34 @@ class TrackRepository {
 
     // 2. 本地没有，从网络获取
     AppLogger.info('TrackRepository', '从网络获取 Track: $bvid');
-    final videoInfo = await _bilibiliApi.getVideoInfo(bvid);
-    final audio = Audio.fromDto(videoInfo);
+    final canonicalBvid = extractBvid(bvid);
+    final requestedCid = extractCid(bvid);
+    final videoInfo = await _bilibiliApi.getVideoInfo(canonicalBvid);
+    final owner = videoInfo['owner'] is Map
+        ? Map<String, dynamic>.from(videoInfo['owner'] as Map)
+        : null;
+    final stat = videoInfo['stat'] is Map
+        ? Map<String, dynamic>.from(videoInfo['stat'] as Map)
+        : null;
+    final rawPic = videoInfo['pic'] ?? videoInfo['cover'];
+    final normalizedCover = rawPic is String && rawPic.isNotEmpty
+        ? normalizeBilibiliUrl(rawPic)
+        : rawPic;
+
+    final dto = <String, dynamic>{
+      ...videoInfo,
+      'bvid': videoInfo['bvid'] ?? canonicalBvid,
+      // 保留调用方请求的粒度：若按纯 BVID 查询，不把单 P 默认 cid 拼入 source_id
+      'cid': requestedCid,
+      'pic': ?normalizedCover,
+      if (owner != null) ...{
+        'artist': videoInfo['artist'] ?? owner['name'],
+        'uploader': videoInfo['uploader'] ?? owner['name'],
+        'uploader_mid': videoInfo['uploader_mid'] ?? owner['mid'],
+      },
+      if (stat != null) 'play': videoInfo['play'] ?? stat['view'],
+    };
+    final audio = Audio.fromDto(dto);
 
     // 3. 存入本地并返回
     return await _trackDao.saveFromAudio(audio);
@@ -153,7 +175,8 @@ class TrackRepository {
       url: '',
       savePath: savePath,
       trackId: track.id,
-      bvid: bvid,
+      bvid: track.bvid ?? extractBvid(bvid),
+      cid: extractCid(bvid),
       title: track.title,
       artist: track.artist,
       coverUrl: track.coverUrl,
@@ -172,11 +195,16 @@ class TrackRepository {
 
   /// 获取下载保存路径
   Future<String> _getSavePath(CachedTrack track) async {
-    final sanitizedTitle = track.title
-        .replaceAll(RegExp(r'[<>:"/\|?*]'), '_')
-        .trim()
-        .substring(0, track.title.length > 50 ? 50 : track.title.length);
-    return '${track.bvid}_$sanitizedTitle.mp3';
+    final cleaned = track.title
+        .replaceAll(RegExp(r'[<>:"/\\|?*]'), '_')
+        .trim();
+    final sanitizedTitle = cleaned.length > 50
+        ? cleaned.substring(0, 50).trimRight()
+        : cleaned;
+    final prefix = track.bvid ?? track.sourceId;
+    return sanitizedTitle.isEmpty
+        ? '$prefix.mp3'
+        : '${prefix}_$sanitizedTitle.mp3';
   }
 
   // ==================== 在线源状态 ====================
@@ -190,12 +218,8 @@ class TrackRepository {
   }) async {
     try {
       final track = await _trackDao.getBySourceId(sourceId);
-      final bvid = track?.bvid ?? sourceId.replaceFirst(RegExp(r'_p\d+$'), '');
-      final partCid =
-          cid ??
-          int.tryParse(
-            RegExp(r'_p(\d+)$').firstMatch(sourceId)?.group(1) ?? '',
-          );
+      final bvid = track?.bvid ?? extractBvid(sourceId);
+      final partCid = cid ?? extractCid(sourceId);
       final streamsData = await _bilibiliApi.getAudioStreams(
         bvid,
         cid: partCid,
@@ -327,27 +351,24 @@ class TrackRepository {
     AppLogger.debug('TrackRepository', '播放历史已记录: trackId=$trackId');
   }
 
-  /// 获取最近播放
+  /// 获取最近播放（单次 SQL JOIN 按 source_id 匹配，避免 N+1 查询）
   Future<List<CachedTrack>> getRecentlyPlayed({int limit = 20}) async {
-    final db = await AppDatabase.instance.database;
-    final history = await db.query(
-      'play_history',
-      orderBy: 'played_at DESC',
-      limit: limit,
+    final db = await _db.database;
+    final rows = await db.rawQuery(
+      '''
+      SELECT t.* FROM tracks t
+      INNER JOIN (
+        SELECT source_id, MAX(played_at) AS max_played
+        FROM play_history
+        WHERE source_id IS NOT NULL AND source_id != ''
+        GROUP BY source_id
+      ) h ON t.source_id = h.source_id
+      ORDER BY h.max_played DESC
+      LIMIT ?
+      ''',
+      [limit],
     );
-
-    final tracks = <CachedTrack>[];
-    for (final item in history) {
-      final trackId = item['track_id'] as int?;
-      if (trackId != null) {
-        final track = await _trackDao.getById(trackId);
-        if (track != null) {
-          tracks.add(track);
-        }
-      }
-    }
-
-    return tracks;
+    return rows.map(CachedTrack.fromMap).toList();
   }
 
   // ==================== 已下载 ====================
@@ -415,9 +436,7 @@ class TrackRepository {
   // ==================== 资源释放 ====================
 
   /// 释放资源
-  void dispose() {
-    _downloadProgressController.close();
-  }
+  void dispose() {}
 }
 
 /// 在线源解析结果

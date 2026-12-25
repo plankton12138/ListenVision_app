@@ -115,7 +115,7 @@ abstract class Playlist with _$Playlist {
 
   /// 创建"我喜欢"系统歌单
   static const favorites = Playlist(
-    id: '1',
+    id: 'system_favorites',
     userId: '0',
     name: '我喜欢',
     type: PlaylistType.system,

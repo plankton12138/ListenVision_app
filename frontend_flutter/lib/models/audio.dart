@@ -16,19 +16,23 @@ class AudioPage {
     required this.duration,
   });
 
-  /// 格式化时长（mm:ss）
-  String get formattedDuration {
-    final minutes = duration ~/ 60;
-    final seconds = duration % 60;
-    return '${minutes.toString().padLeft(2, '0')}:${seconds.toString().padLeft(2, '0')}';
-  }
+  /// 格式化时长（mm:ss 或 hh:mm:ss）
+  String get formattedDuration => formatDuration(duration);
 
   /// 静态格式化（供外部使用）
   static String formatDuration(int? seconds) {
-    if (seconds == null) return '--:--';
-    final minutes = seconds ~/ 60;
+    if (seconds == null || seconds < 0) return '--:--';
+    final totalMinutes = seconds ~/ 60;
     final secs = seconds % 60;
-    return '${minutes.toString().padLeft(2, '0')}:${secs.toString().padLeft(2, '0')}';
+    if (totalMinutes >= 60) {
+      final hours = totalMinutes ~/ 60;
+      final mins = totalMinutes % 60;
+      return '${hours.toString().padLeft(2, '0')}:'
+          '${mins.toString().padLeft(2, '0')}:'
+          '${secs.toString().padLeft(2, '0')}';
+    }
+    return '${totalMinutes.toString().padLeft(2, '0')}:'
+        '${secs.toString().padLeft(2, '0')}';
   }
 }
 
@@ -72,48 +76,50 @@ abstract class Audio with _$Audio {
       return value.toString();
     }
 
-    // 统一封面字段解析（支持多种命名方式）
-    // 后端可能返回：'cover', 'pic', 'cover', 'coverUrl', 'cover_url'
-    String? safeCoverUrl() {
-      // 优先级1：检查 'cover'（推荐）
-      if (json['cover'] != null) {
-        final value = json['cover'];
-        if (value is String && value.isNotEmpty) return value;
-        if (value is Map && value['url'] != null) return value['url'] as String;
-        return value.toString();
+    String? extractNonEmptyUrl(dynamic value) {
+      if (value == null) return null;
+      if (value is String) {
+        final trimmed = value.trim();
+        return trimmed.isNotEmpty ? trimmed : null;
       }
-      // 优先级2：检查 'pic'（搜索页面使用）
-      if (json['pic'] != null) {
-        final value = json['pic'];
-        if (value is String && value.isNotEmpty) return value;
-        if (value is Map && value['url'] != null) return value['url'] as String;
-        return value.toString();
+      if (value is Map && value['url'] != null) {
+        final trimmed = value['url'].toString().trim();
+        return trimmed.isNotEmpty ? trimmed : null;
       }
-      // 优先级3：检查 'coverUrl'（标准字段）
-      if (json['coverUrl'] != null) {
-        return json['coverUrl'] as String?;
-      }
-      // 优先级4：检查 'cover_url'
-      if (json['cover_url'] != null) {
-        return json['cover_url'] as String?;
-      }
-      // 优先级5：默认：返回空
-      return null;
+      final trimmed = value.toString().trim();
+      return trimmed.isNotEmpty ? trimmed : null;
     }
+
+    // 统一封面字段解析（支持多种命名方式，空字符串自动回退下一候选）
+    String? safeCoverUrl() {
+      return extractNonEmptyUrl(json['cover']) ??
+          extractNonEmptyUrl(json['pic']) ??
+          extractNonEmptyUrl(json['coverUrl']) ??
+          extractNonEmptyUrl(json['cover_url']);
+    }
+
+    final owner = json['owner'] is Map ? json['owner'] as Map : null;
+    final stat = json['stat'] is Map ? json['stat'] as Map : null;
 
     return Audio(
       id: safeString(json['bvid'] ?? json['id'] ?? json['bvId']) ?? '',
       title: safeString(json['title']) ?? '',
-      artist: safeString(json['artist'] ?? json['author'] ?? json['uname']),
+      artist: safeString(
+        json['artist'] ?? json['author'] ?? json['uname'] ?? owner?['name'],
+      ),
       album: safeString(json['album']),
       albumTitle: safeString(json['album_title'] ?? json['albumTitle']),
-      coverUrl: safeCoverUrl(),  // ✅ 统一封面字段解析
+      coverUrl: safeCoverUrl(),
       streamUrl: safeString(json['stream_url'] ?? json['streamUrl']),
       duration: _parseDuration(json['duration']),
       description: safeString(json['description'] ?? json['desc']),
-      playCount: _parsePlayCount(json['play']),
-      uploader: safeString(json['uploader'] ?? json['author']),
-      uploaderMid: safeString(json['uploader_mid'] ?? json['mid']),
+      playCount: _parsePlayCount(json['play'] ?? stat?['view']),
+      uploader: safeString(
+        json['uploader'] ?? json['author'] ?? owner?['name'],
+      ),
+      uploaderMid: safeString(
+        json['uploader_mid'] ?? json['mid'] ?? owner?['mid'],
+      ),
       publishedAt: _parseDateTime(json['pubdate'] ?? json['published_at'] ?? json['publishedAt']),
       createdAt: _parseDateTime(json['created_at'] ?? json['createdAt']),
       updatedAt: _parseDateTime(json['updated_at'] ?? json['updatedAt']),
@@ -188,6 +194,7 @@ abstract class Audio with _$Audio {
   /// 转换为 PlaylistItem
   PlaylistItem toPlaylistItem({required String playlistId, required int position}) {
     return PlaylistItem(
+      playlistId: playlistId,
       bvid: id,
       cid: cid,
       title: title,
@@ -195,6 +202,7 @@ abstract class Audio with _$Audio {
       albumTitle: albumTitle,
       duration: duration,
       coverUrl: coverUrl,
+      localPath: localPath,
       position: position,
     );
   }

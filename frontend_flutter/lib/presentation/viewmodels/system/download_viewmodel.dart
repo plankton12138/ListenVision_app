@@ -1,10 +1,13 @@
 import 'dart:async';
+import 'dart:io';
 
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:listenvision/core/state/state_utils.dart';
 import 'package:freezed_annotation/freezed_annotation.dart';
 import 'package:riverpod_annotation/riverpod_annotation.dart';
 
 import '../../../core/utils/app_logger.dart';
+import '../../../core/utils/local_track_id.dart';
 import '../../../data/repositories/download_repository.dart';
 import '../../../data/repositories/repository_providers.dart';
 import '../../../data/repositories/track_repository.dart'
@@ -32,6 +35,7 @@ abstract class DownloadModelState with _$DownloadModelState {
   /// 已加载
   const factory DownloadModelState.loaded({
     required List<DownloadTask> downloads,
+    @Default(<int>{}) Set<int> operatingTaskIds,
   }) = DownloadModelStateLoaded;
 
   /// 错误
@@ -54,6 +58,7 @@ class DownloadViewModel extends _$DownloadViewModel {
   StreamSubscription<DownloadProgressEvent>? _progressSub;
   StreamSubscription<int>? _queueSub;
   Timer? _debounceTimer;
+  final Map<int, Timer> _progressCleanupTimers = {};
 
   // 单任务进度缓存（taskId -> progress）
   final Map<int, int> _taskProgress = {};
@@ -61,9 +66,8 @@ class DownloadViewModel extends _$DownloadViewModel {
   // 队列位置缓存（taskId -> queuePosition）
   final Map<int, int> _queuePositions = {};
 
-  // 操作状态缓存（taskId -> isLoading）用于 UI 反馈
-  // Phase 3: 使用稳定特性替代实验性 Mutations
-  final Map<int, bool> _operationStates = {};
+  // 正在执行操作中的任务 ID 集合（同步写入 DownloadModelStateLoaded，避免被 Freezed 相等性吞掉）
+  final Set<int> _operatingTaskIds = {};
 
   @override
   Future<DownloadModelState> build() async {
@@ -73,6 +77,10 @@ class DownloadViewModel extends _$DownloadViewModel {
       // 设置清理回调
       ref.onDispose(() {
         _debounceTimer?.cancel();
+        for (final timer in _progressCleanupTimers.values) {
+          timer.cancel();
+        }
+        _progressCleanupTimers.clear();
         _progressSub?.cancel();
         _queueSub?.cancel();
       });
@@ -94,11 +102,16 @@ class DownloadViewModel extends _$DownloadViewModel {
         await _repository!.rebuildState();
       } catch (e) {
         AppLogger.error('DownloadViewModel', 'rebuildState 失败: $e');
-        // 继续执行，不阻塞
+      }
+      if (!ref.mounted) {
+        return const DownloadModelState.loaded(downloads: []);
       }
 
       // 加载任务
       final tasks = await _repository!.getAllTasks();
+      if (!ref.mounted) {
+        return const DownloadModelState.loaded(downloads: []);
+      }
       _updateQueuePositions();
 
       // 恢复未完成的任务（捕获异常，防止导致整个 build 失败）
@@ -106,15 +119,50 @@ class DownloadViewModel extends _$DownloadViewModel {
         await _resumeIncompleteTasks();
       } catch (e) {
         AppLogger.error('DownloadViewModel', '恢复任务失败: $e');
-        // 继续执行，不阻塞 UI 加载
+      }
+      if (!ref.mounted) {
+        return const DownloadModelState.loaded(downloads: []);
       }
 
-      return DownloadModelState.loaded(downloads: tasks);
+      return _buildLoadedState(tasks);
     } catch (e, stack) {
       AppLogger.error('DownloadViewModel', 'build 失败: $e\n$stack');
       // 返回空列表而不是抛出异常，让 UI 能正常显示
-      return DownloadModelState.loaded(downloads: []);
+      return const DownloadModelState.loaded(downloads: []);
     }
+  }
+
+  DownloadModelState _buildLoadedState(List<DownloadTask> tasks) {
+    return DownloadModelState.loaded(
+      downloads: List<DownloadTask>.unmodifiable(tasks),
+      operatingTaskIds: Set<int>.unmodifiable(_operatingTaskIds),
+    );
+  }
+
+  void _emitLoaded(List<DownloadTask> tasks) {
+    if (!ref.mounted) return;
+    state = AsyncData(_buildLoadedState(tasks));
+  }
+
+  void _invalidateDownloadProviders({
+    String? bvid,
+    int? cid,
+    int? trackId,
+  }) {
+    if (!ref.mounted) return;
+    if (bvid != null && bvid.isNotEmpty) {
+      ref.invalidate(trackByBvidProvider(bvid));
+      ref.invalidate(isTrackDownloadedProvider(bvid));
+      if (cid != null && cid > 0) {
+        final sourceId = bilibiliTrackSourceId(bvid, cid: cid);
+        ref.invalidate(trackByBvidProvider(sourceId));
+        ref.invalidate(isTrackDownloadedProvider(sourceId));
+      }
+    }
+    if (trackId != null) {
+      ref.invalidate(downloadTaskByTrackIdProvider(trackId));
+    }
+    ref.invalidate(downloadedTracksProvider);
   }
 
   /// 恢复未完成的任务（pending + paused + downloading）
@@ -125,6 +173,7 @@ class DownloadViewModel extends _$DownloadViewModel {
   /// - downloading: 崩溃前在下载，检查临时文件状态后决定是否恢复
   Future<void> _resumeIncompleteTasks() async {
     final tasks = await _repository!.getIncompleteTasks();
+    if (!ref.mounted) return;
     for (final task in tasks) {
       if (!ref.mounted) return;
       if (task.id == null ||
@@ -136,26 +185,45 @@ class DownloadViewModel extends _$DownloadViewModel {
           task.status == DownloadStatus.downloading ||
           task.status == DownloadStatus.stalled) {
         await _repository!.resumeDownload(task.id!);
+        if (!ref.mounted) return;
       }
     }
   }
 
   /// 处理进度更新
   Future<void> _onProgressUpdate(DownloadProgressEvent event) async {
+    if (!ref.mounted) return;
     _taskProgress[event.taskId] = event.progress;
 
-    if (event.progress >= 100) {
-      Future.delayed(const Duration(seconds: 2), () {
-        _taskProgress.remove(event.taskId);
-      });
+    if (event.progress >= 100 || event.stage == 'completed') {
+      _progressCleanupTimers[event.taskId]?.cancel();
+      _progressCleanupTimers[event.taskId] = Timer(
+        const Duration(seconds: 2),
+        () {
+          _progressCleanupTimers.remove(event.taskId);
+          _taskProgress.remove(event.taskId);
+        },
+      );
+    }
+
+    if (event.stage == 'completed') {
+      final matchedTask = state.valueOrNull?.downloads
+          .cast<DownloadTask?>()
+          .firstWhere((t) => t?.id == event.taskId, orElse: () => null);
+      _invalidateDownloadProviders(
+        bvid: event.bvid,
+        cid: matchedTask?.cid,
+        trackId: event.trackId,
+      );
     }
 
     _debounceTimer?.cancel();
     _debounceTimer = Timer(const Duration(milliseconds: 300), () async {
-      // 官方推荐：异步操作后检查 ref.mounted
       if (!ref.mounted) return;
       final tasks = await _repository!.getAllTasks();
-      state = AsyncData(DownloadModelState.loaded(downloads: tasks));
+      if (!ref.mounted) return;
+      _updateQueuePositions();
+      _emitLoaded(tasks);
     });
   }
 
@@ -178,8 +246,7 @@ class DownloadViewModel extends _$DownloadViewModel {
   bool isInQueue(int taskId) => _repository?.isInQueue(taskId) ?? false;
 
   /// 检查任务是否正在操作（用于 UI 反馈）
-  /// Phase 3: 稳定特性替代实验性 Mutations
-  bool isOperating(int taskId) => _operationStates[taskId] ?? false;
+  bool isOperating(int taskId) => _operatingTaskIds.contains(taskId);
 
   /// 添加下载任务（新架构 - 持久化到数据库）
   Future<DownloadTask?> addDownload({
@@ -195,18 +262,32 @@ class DownloadViewModel extends _$DownloadViewModel {
       AppLogger.info('DownloadViewModel', '添加下载任务: $bvid, cid: $cid');
 
       final existingTask = await _repository!.getTaskByBvid(bvid, cid: cid);
+      if (!ref.mounted) return null;
       if (existingTask != null) {
         AppLogger.info(
           'DownloadViewModel',
           '任务已存在: $bvid cid=$cid, 状态: ${existingTask.status}',
         );
 
-        if (existingTask.isCompleted) {
+        final completedFileExists =
+            kIsWeb ||
+            (existingTask.savePath.isNotEmpty &&
+                File(existingTask.savePath).existsSync());
+
+        if (existingTask.isCompleted && completedFileExists) {
           throw DownloadTaskException('任务已完成，保存在: ${existingTask.savePath}');
         } else if (existingTask.isActive) {
           throw DownloadTaskException('任务已在下载队列中');
-        } else if (existingTask.isFailed) {
+        } else if (existingTask.status == DownloadStatus.paused ||
+            existingTask.status == DownloadStatus.stalled) {
+          if (existingTask.id != null) {
+            await resumeDownload(existingTask.id!);
+            if (!ref.mounted) return null;
+            return await _repository!.getTaskByBvid(bvid, cid: cid);
+          }
+        } else if (existingTask.isFailed && existingTask.id != null) {
           await _repository!.deleteDownloadTask(existingTask.id!);
+          if (!ref.mounted) return null;
         }
       }
 
@@ -219,13 +300,14 @@ class DownloadViewModel extends _$DownloadViewModel {
         coverUrl: coverUrl,
         albumTitle: albumTitle,
       );
+      if (!ref.mounted) return null;
 
       final tasks = await _repository!.getAllTasks();
+      if (!ref.mounted) return null;
       _updateQueuePositions();
       unawaited(_repository!.startDownload(taskId));
 
-      if (!ref.mounted) return null;
-      state = AsyncData(DownloadModelState.loaded(downloads: tasks));
+      _emitLoaded(tasks);
 
       return await _repository!.getTaskByBvid(bvid, cid: cid);
     } catch (e) {
@@ -236,15 +318,12 @@ class DownloadViewModel extends _$DownloadViewModel {
 
   /// 暂停下载
   Future<void> pauseDownload(int taskId) async {
-    _operationStates[taskId] = true; // 开始操作
-    // 先更新 state 以触发 UI 重建（显示操作中状态）
-    if (ref.mounted) {
-      final currentTasks = state.valueOrNull?.downloads ?? [];
-      state = AsyncData(DownloadModelState.loaded(downloads: currentTasks));
-    }
+    _operatingTaskIds.add(taskId);
+    _emitLoaded(state.valueOrNull?.downloads ?? []);
 
     try {
       await _repository!.pauseDownload(taskId);
+      _progressCleanupTimers.remove(taskId)?.cancel();
       _taskProgress.remove(taskId);
 
       AppLogger.info('DownloadViewModel', '已暂停任务: $taskId');
@@ -252,24 +331,21 @@ class DownloadViewModel extends _$DownloadViewModel {
       AppLogger.error('DownloadViewModel', '暂停任务失败: $e');
       rethrow;
     } finally {
-      _operationStates[taskId] = false; // 结束操作
-      // 触发重建，确保 UI 能感知到操作状态的变化
+      _operatingTaskIds.remove(taskId);
       if (ref.mounted) {
         final tasks = await _repository!.getAllTasks();
-        _updateQueuePositions();
-        state = AsyncData(DownloadModelState.loaded(downloads: tasks));
+        if (ref.mounted) {
+          _updateQueuePositions();
+          _emitLoaded(tasks);
+        }
       }
     }
   }
 
   /// 恢复下载
   Future<void> resumeDownload(int taskId) async {
-    _operationStates[taskId] = true;
-    // 先更新 state 以触发 UI 重建（显示操作中状态）
-    if (ref.mounted) {
-      final currentTasks = state.valueOrNull?.downloads ?? [];
-      state = AsyncData(DownloadModelState.loaded(downloads: currentTasks));
-    }
+    _operatingTaskIds.add(taskId);
+    _emitLoaded(state.valueOrNull?.downloads ?? []);
 
     try {
       await _repository!.resumeDownload(taskId);
@@ -279,24 +355,21 @@ class DownloadViewModel extends _$DownloadViewModel {
       AppLogger.error('DownloadViewModel', '恢复任务失败: $e');
       rethrow;
     } finally {
-      _operationStates[taskId] = false;
-      // 触发一次 state 更新，确保 UI 能感知到操作状态的变化
+      _operatingTaskIds.remove(taskId);
       if (ref.mounted) {
         final tasks = await _repository!.getAllTasks();
-        _updateQueuePositions();
-        state = AsyncData(DownloadModelState.loaded(downloads: tasks));
+        if (ref.mounted) {
+          _updateQueuePositions();
+          _emitLoaded(tasks);
+        }
       }
     }
   }
 
   /// 强制恢复下载（忽略卡死/失败状态）
   Future<void> forceResume(int taskId) async {
-    _operationStates[taskId] = true;
-    // 先更新 state 以触发 UI 重建（显示操作中状态）
-    if (ref.mounted) {
-      final currentTasks = state.valueOrNull?.downloads ?? [];
-      state = AsyncData(DownloadModelState.loaded(downloads: currentTasks));
-    }
+    _operatingTaskIds.add(taskId);
+    _emitLoaded(state.valueOrNull?.downloads ?? []);
 
     try {
       await _repository!.forceResume(taskId);
@@ -305,67 +378,89 @@ class DownloadViewModel extends _$DownloadViewModel {
       AppLogger.error('DownloadViewModel', '强制恢复任务失败: $e');
       rethrow;
     } finally {
-      _operationStates[taskId] = false;
+      _operatingTaskIds.remove(taskId);
       if (ref.mounted) {
         final tasks = await _repository!.getAllTasks();
-        _updateQueuePositions();
-        state = AsyncData(DownloadModelState.loaded(downloads: tasks));
+        if (ref.mounted) {
+          _updateQueuePositions();
+          _emitLoaded(tasks);
+        }
       }
     }
   }
 
   /// 删除下载任务
   Future<void> deleteDownload(int taskId, {bool deleteFile = false}) async {
-    _operationStates[taskId] = true;
-    // 先更新 state 以触发 UI 重建（显示操作中状态）
-    if (ref.mounted) {
-      final currentTasks = state.valueOrNull?.downloads ?? [];
-      state = AsyncData(DownloadModelState.loaded(downloads: currentTasks));
-    }
+    final existingTask = state.valueOrNull?.downloads
+        .cast<DownloadTask?>()
+        .firstWhere((t) => t?.id == taskId, orElse: () => null);
+    _operatingTaskIds.add(taskId);
+    _emitLoaded(state.valueOrNull?.downloads ?? []);
 
     try {
       await _repository!.deleteDownloadTask(taskId, deleteFile: deleteFile);
+      _progressCleanupTimers.remove(taskId)?.cancel();
       _taskProgress.remove(taskId);
       _queuePositions.remove(taskId);
+
+      if (ref.mounted) {
+        _invalidateDownloadProviders(
+          bvid: existingTask?.bvid,
+          cid: existingTask?.cid,
+          trackId: existingTask?.trackId,
+        );
+      }
 
       AppLogger.info('DownloadViewModel', '已删除任务: $taskId');
     } catch (e) {
       AppLogger.error('DownloadViewModel', '删除任务失败: $e');
       rethrow;
     } finally {
-      _operationStates[taskId] = false;
+      _operatingTaskIds.remove(taskId);
       if (ref.mounted) {
         final tasks = await _repository!.getAllTasks();
-        _updateQueuePositions();
-        state = AsyncData(DownloadModelState.loaded(downloads: tasks));
+        if (ref.mounted) {
+          _updateQueuePositions();
+          _emitLoaded(tasks);
+        }
       }
     }
   }
 
   /// 取消下载
   Future<void> cancelDownload(int taskId) async {
-    _operationStates[taskId] = true;
-    // 先更新 state 以触发 UI 重建（显示操作中状态）
-    if (ref.mounted) {
-      final currentTasks = state.valueOrNull?.downloads ?? [];
-      state = AsyncData(DownloadModelState.loaded(downloads: currentTasks));
-    }
+    final existingTask = state.valueOrNull?.downloads
+        .cast<DownloadTask?>()
+        .firstWhere((t) => t?.id == taskId, orElse: () => null);
+    _operatingTaskIds.add(taskId);
+    _emitLoaded(state.valueOrNull?.downloads ?? []);
 
     try {
       await _repository!.cancelDownload(taskId);
+      _progressCleanupTimers.remove(taskId)?.cancel();
       _taskProgress.remove(taskId);
       _queuePositions.remove(taskId);
+
+      if (ref.mounted) {
+        _invalidateDownloadProviders(
+          bvid: existingTask?.bvid,
+          cid: existingTask?.cid,
+          trackId: existingTask?.trackId,
+        );
+      }
 
       AppLogger.info('DownloadViewModel', '已取消任务: $taskId');
     } catch (e) {
       AppLogger.error('DownloadViewModel', '取消任务失败: $e');
       rethrow;
     } finally {
-      _operationStates[taskId] = false;
+      _operatingTaskIds.remove(taskId);
       if (ref.mounted) {
         final tasks = await _repository!.getAllTasks();
-        _updateQueuePositions();
-        state = AsyncData(DownloadModelState.loaded(downloads: tasks));
+        if (ref.mounted) {
+          _updateQueuePositions();
+          _emitLoaded(tasks);
+        }
       }
     }
   }
@@ -377,8 +472,9 @@ class DownloadViewModel extends _$DownloadViewModel {
 
       if (!ref.mounted) return;
       final tasks = await _repository!.getAllTasks();
+      if (!ref.mounted) return;
 
-      state = AsyncData(DownloadModelState.loaded(downloads: tasks));
+      _emitLoaded(tasks);
       AppLogger.info('DownloadViewModel', '清空已完成任务');
     } catch (e) {
       AppLogger.error('DownloadViewModel', '清空任务失败: $e');
@@ -392,8 +488,9 @@ class DownloadViewModel extends _$DownloadViewModel {
 
       if (!ref.mounted) return;
       final tasks = await _repository!.getAllTasks();
+      if (!ref.mounted) return;
 
-      state = AsyncData(DownloadModelState.loaded(downloads: tasks));
+      _emitLoaded(tasks);
       AppLogger.info('DownloadViewModel', '重试失败任务');
     } catch (e) {
       AppLogger.error('DownloadViewModel', '重试失败: $e');
@@ -407,8 +504,9 @@ class DownloadViewModel extends _$DownloadViewModel {
 
       if (!ref.mounted) return;
       final tasks = await _repository!.getAllTasks();
+      if (!ref.mounted) return;
 
-      state = AsyncData(DownloadModelState.loaded(downloads: tasks));
+      _emitLoaded(tasks);
       AppLogger.info('DownloadViewModel', '重试卡死任务');
     } catch (e) {
       AppLogger.error('DownloadViewModel', '重试卡死任务失败: $e');
@@ -422,9 +520,10 @@ class DownloadViewModel extends _$DownloadViewModel {
 
       if (!ref.mounted) return;
       final tasks = await _repository!.getAllTasks();
+      if (!ref.mounted) return;
       _updateQueuePositions();
 
-      state = AsyncData(DownloadModelState.loaded(downloads: tasks));
+      _emitLoaded(tasks);
       AppLogger.info('DownloadViewModel', '暂停所有任务');
     } catch (e) {
       AppLogger.error('DownloadViewModel', '暂停所有任务失败: $e');
@@ -452,5 +551,11 @@ class DownloadViewModel extends _$DownloadViewModel {
 extension DownloadModelStateX on DownloadModelState {
   /// 获取下载任务列表
   List<DownloadTask> get downloads =>
-      maybeWhen(loaded: (tasks) => tasks, orElse: () => const []);
+      maybeWhen(loaded: (tasks, _) => tasks, orElse: () => const []);
+
+  /// 获取正在操作中的任务 ID 集合
+  Set<int> get operatingTaskIds => maybeWhen(
+    loaded: (_, operating) => operating,
+    orElse: () => const <int>{},
+  );
 }

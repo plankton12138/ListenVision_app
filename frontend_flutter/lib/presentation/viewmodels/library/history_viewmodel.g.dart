@@ -64,7 +64,7 @@ final class HistoryViewModelProvider
   HistoryViewModel create() => HistoryViewModel();
 }
 
-String _$historyViewModelHash() => r'bb293bd9b714ee87dd5b9a2488be1efd462211a0';
+String _$historyViewModelHash() => r'1968ba3d89c766da211d081313b272d4f065bca9';
 
 /// 播放历史 ViewModel
 ///
@@ -87,58 +87,6 @@ abstract class _$HistoryViewModel extends $AsyncNotifier<HistoryState> {
     element.handleCreate(ref, build);
   }
 }
-
-/// Provider 定义
-
-@ProviderFor(historyRepository)
-final historyRepositoryProvider = HistoryRepositoryProvider._();
-
-/// Provider 定义
-
-final class HistoryRepositoryProvider
-    extends
-        $FunctionalProvider<
-          PlayHistoryRepository,
-          PlayHistoryRepository,
-          PlayHistoryRepository
-        >
-    with $Provider<PlayHistoryRepository> {
-  /// Provider 定义
-  HistoryRepositoryProvider._()
-    : super(
-        from: null,
-        argument: null,
-        retry: null,
-        name: r'historyRepositoryProvider',
-        isAutoDispose: true,
-        dependencies: null,
-        $allTransitiveDependencies: null,
-      );
-
-  @override
-  String debugGetCreateSourceHash() => _$historyRepositoryHash();
-
-  @$internal
-  @override
-  $ProviderElement<PlayHistoryRepository> $createElement(
-    $ProviderPointer pointer,
-  ) => $ProviderElement(pointer);
-
-  @override
-  PlayHistoryRepository create(Ref ref) {
-    return historyRepository(ref);
-  }
-
-  /// {@macro riverpod.override_with_value}
-  Override overrideWithValue(PlayHistoryRepository value) {
-    return $ProviderOverride(
-      origin: this,
-      providerOverride: $SyncValueProvider<PlayHistoryRepository>(value),
-    );
-  }
-}
-
-String _$historyRepositoryHash() => r'6ebc71d52aebb1c03221b101850ad794485c6f70';
 
 /// 历史状态 Provider - 用于 UI 层监听状态
 

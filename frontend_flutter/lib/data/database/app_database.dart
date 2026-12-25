@@ -12,7 +12,7 @@ import '../../models/download_task.dart';
 /// - play_history: 播放历史
 class AppDatabase {
   static final AppDatabase instance = AppDatabase._init();
-  static const schemaVersion = 14;
+  static const schemaVersion = 15;
   Database? _database;
   Future<Database>? _opening;
   final String? _path;
@@ -50,8 +50,24 @@ class AppDatabase {
       path,
       options: OpenDatabaseOptions(
         version: schemaVersion,
+        onConfigure: (db) async {
+          final currentVersion =
+              Sqflite.firstIntValue(await db.rawQuery('PRAGMA user_version')) ??
+              0;
+          // 新建或已是最新版时在 onConfigure 立即启用外键；
+          // 跨版本升级期间遵循 SQLite 表重建迁移规范暂关闭外键，避免旧版 DROP TABLE
+          // 触发 ON DELETE CASCADE 误删子表数据，并在升级提交后的 onOpen 立即启用外键。
+          if (currentVersion == 0 || currentVersion >= schemaVersion) {
+            await db.execute('PRAGMA foreign_keys = ON');
+          } else {
+            await db.execute('PRAGMA foreign_keys = OFF');
+          }
+        },
         onCreate: _createDB,
         onUpgrade: _onUpgrade,
+        onOpen: (db) async {
+          await db.execute('PRAGMA foreign_keys = ON');
+        },
       ),
     );
 
@@ -60,10 +76,10 @@ class AppDatabase {
     // 使用 rawQuery 而不是 execute 来执行 PRAGMA 语句
     await db.rawQuery('PRAGMA journal_mode=WAL');
     await db.rawQuery('PRAGMA synchronous=NORMAL');
-    await db.rawQuery('PRAGMA cache_size=-64000'); // 64MB 缓存
+    await db.rawQuery('PRAGMA cache_size=-8000'); // 8MB 缓存
     await db.rawQuery('PRAGMA temp_store=MEMORY');
 
-    AppLogger.info('AppDatabase', 'WAL 模式已启用');
+    AppLogger.info('AppDatabase', 'WAL 模式与外键约束已启用');
 
     return db;
   }
@@ -149,6 +165,7 @@ class AppDatabase {
         id $idType,
         track_id $intType,
         source_id $textType,
+        origin_id $textNullableType,
         title $textType,
         artist $textNullableType,
         cover_url $textNullableType,
@@ -194,47 +211,95 @@ class AppDatabase {
     ''');
 
     // 创建索引
-    await db.execute('''
-      CREATE INDEX idx_tracks_source_id ON tracks(source_id)
-    ''');
-    await db.execute('''
-      CREATE INDEX idx_tracks_source_type ON tracks(source_type)
-    ''');
-    await db.execute('''
-      CREATE INDEX idx_tracks_is_downloaded ON tracks(is_downloaded)
-    ''');
-    await db.execute('''
-      CREATE INDEX idx_tracks_is_favorite ON tracks(is_favorite)
-    ''');
-    await db.execute('''
-      CREATE INDEX idx_tracks_online_status ON tracks(online_status)
-    ''');
-    await db.execute('''
-      CREATE INDEX idx_tracks_playlist ON tracks(playlist_id, position)
-    ''');
-    await db.execute('''
-      CREATE INDEX idx_download_tasks_status ON download_tasks(status)
-    ''');
-    await db.execute('''
-      CREATE INDEX idx_download_tasks_bvid ON download_tasks(bvid)
-    ''');
-    await db.execute('''
-      CREATE INDEX idx_play_history_played_at ON play_history(played_at)
-    ''');
-    await db.execute('''
-      CREATE INDEX idx_playlists_type ON playlists(type)
-    ''');
-    await db.execute('''
-      CREATE INDEX idx_playlists_system_type ON playlists(system_type)
-    ''');
-    await db.execute('''
-      CREATE INDEX idx_playlist_items_playlist ON playlist_items(playlist_id, position)
-    ''');
-    await db.execute('''
-      CREATE INDEX idx_playlist_items_track ON playlist_items(track_id)
-    ''');
+    await db.execute(
+      'CREATE INDEX idx_tracks_source_id ON tracks(source_id)',
+    );
+    await db.execute(
+      'CREATE INDEX idx_tracks_source_type ON tracks(source_type)',
+    );
+    await db.execute(
+      'CREATE INDEX idx_tracks_is_downloaded ON tracks(is_downloaded)',
+    );
+    await db.execute(
+      'CREATE INDEX idx_tracks_is_favorite ON tracks(is_favorite)',
+    );
+    await db.execute(
+      'CREATE INDEX idx_tracks_online_status ON tracks(online_status)',
+    );
+    await db.execute(
+      'CREATE INDEX idx_tracks_playlist ON tracks(playlist_id, position)',
+    );
+    await db.execute(
+      'CREATE INDEX idx_tracks_updated_at ON tracks(updated_at)',
+    );
+    await db.execute(
+      'CREATE INDEX idx_download_tasks_status ON download_tasks(status)',
+    );
+    await db.execute(
+      'CREATE INDEX idx_download_tasks_bvid ON download_tasks(bvid)',
+    );
+    await db.execute(
+      'CREATE INDEX idx_download_tasks_track_id ON download_tasks(track_id)',
+    );
+    await db.execute(
+      'CREATE INDEX idx_play_history_played_at ON play_history(played_at)',
+    );
+    await db.execute(
+      'CREATE INDEX idx_play_history_source_played ON play_history(source_id, played_at)',
+    );
+    await db.execute(
+      'CREATE INDEX idx_playlists_type ON playlists(type)',
+    );
+    await db.execute(
+      'CREATE INDEX idx_playlists_system_type ON playlists(system_type)',
+    );
+    await db.execute(
+      'CREATE INDEX idx_playlist_items_playlist ON playlist_items(playlist_id, position)',
+    );
+    await db.execute(
+      'CREATE INDEX idx_playlist_items_track ON playlist_items(track_id)',
+    );
 
     AppLogger.info('AppDatabase', '数据库表创建完成');
+  }
+
+  Future<Set<String>> _getTableColumns(Database db, String table) async {
+    final rows = await db.rawQuery('PRAGMA table_info($table)');
+    return rows.map((row) => row['name'] as String).toSet();
+  }
+
+  Future<bool> _tableExists(Database db, String table) async {
+    final rows = await db.rawQuery(
+      "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?",
+      [table],
+    );
+    return rows.isNotEmpty;
+  }
+
+  Future<void> _addColumnIfMissing(
+    Database db,
+    String table,
+    String columnName,
+    String columnDef,
+  ) async {
+    final columns = await _getTableColumns(db, table);
+    if (!columns.contains(columnName)) {
+      await db.execute('ALTER TABLE $table ADD COLUMN $columnName $columnDef');
+      AppLogger.info('AppDatabase', '表 $table 添加 $columnName 字段成功');
+    }
+  }
+
+  String _selectColumnExpr(
+    Set<String> existingColumns,
+    String column, {
+    String fallback = 'NULL',
+    String? coalesceFallback,
+  }) {
+    if (!existingColumns.contains(column)) return fallback;
+    if (coalesceFallback != null) {
+      return 'COALESCE($column, $coalesceFallback)';
+    }
+    return column;
   }
 
   Future _onUpgrade(Database db, int oldVersion, int newVersion) async {
@@ -264,7 +329,7 @@ class AppDatabase {
       await _upgradeToV6(db);
     }
 
-    // 未来版本升级在这里继续
+    // 版本 6 -> 9: 删除服务端同步字段
     if (oldVersion < 9) {
       await _upgradeToV9(db);
     }
@@ -293,147 +358,117 @@ class AppDatabase {
     if (oldVersion < 14) {
       await _upgradeToV14(db);
     }
+
+    // 版本 14 -> 15: 分离 play_history.origin_id、回填 source_id、补充缺失索引
+    if (oldVersion < 15) {
+      await _upgradeToV15(db);
+    }
   }
 
   /// 升级到版本 2：添加断点续传支持字段
   Future<void> _upgradeToV2(Database db) async {
     AppLogger.info('AppDatabase', '升级数据库到 V2：添加断点续传字段');
+    if (!await _tableExists(db, 'download_tasks')) return;
 
-    // 添加新字段到 download_tasks 表
-    try {
-      await db.execute('''
-        ALTER TABLE download_tasks
-        ADD COLUMN temp_file_path TEXT
-      ''');
-      AppLogger.info('AppDatabase', '添加 temp_file_path 字段成功');
-    } catch (e) {
-      // 字段可能已存在，忽略错误
-      AppLogger.debug('AppDatabase', 'temp_file_path 字段可能已存在: $e');
-    }
-
-    try {
-      await db.execute('''
-        ALTER TABLE download_tasks
-        ADD COLUMN etag TEXT
-      ''');
-      AppLogger.info('AppDatabase', '添加 etag 字段成功');
-    } catch (e) {
-      AppLogger.debug('AppDatabase', 'etag 字段可能已存在: $e');
-    }
-
-    try {
-      await db.execute('''
-        ALTER TABLE download_tasks
-        ADD COLUMN last_modified TEXT
-      ''');
-      AppLogger.info('AppDatabase', '添加 last_modified 字段成功');
-    } catch (e) {
-      AppLogger.debug('AppDatabase', 'last_modified 字段可能已存在: $e');
-    }
+    await _addColumnIfMissing(db, 'download_tasks', 'temp_file_path', 'TEXT');
+    await _addColumnIfMissing(db, 'download_tasks', 'etag', 'TEXT');
+    await _addColumnIfMissing(db, 'download_tasks', 'last_modified', 'TEXT');
   }
 
   /// 升级到版本 3：添加 request_id 字段用于断线重连
   Future<void> _upgradeToV3(Database db) async {
     AppLogger.info('AppDatabase', '升级数据库到 V3：添加 request_id 字段');
+    if (!await _tableExists(db, 'download_tasks')) return;
 
-    try {
-      await db.execute('''
-        ALTER TABLE download_tasks
-        ADD COLUMN request_id TEXT
-      ''');
-      AppLogger.info('AppDatabase', '添加 request_id 字段成功');
-    } catch (e) {
-      // 字段可能已存在，忽略错误
-      AppLogger.debug('AppDatabase', 'request_id 字段可能已存在: $e');
-    }
+    await _addColumnIfMissing(db, 'download_tasks', 'request_id', 'TEXT');
   }
 
   /// 升级到版本 4：添加下载可靠性字段
   Future<void> _upgradeToV4(Database db) async {
     AppLogger.info('AppDatabase', '升级数据库到 V4：添加下载可靠性字段');
+    if (!await _tableExists(db, 'download_tasks')) return;
 
-    Future<void> addColumn(String sql, String columnName) async {
-      try {
-        await db.execute(sql);
-        AppLogger.info('AppDatabase', '添加 $columnName 字段成功');
-      } catch (e) {
-        AppLogger.debug('AppDatabase', '$columnName 字段可能已存在: $e');
-      }
-    }
-
-    await addColumn('''
-      ALTER TABLE download_tasks
-      ADD COLUMN last_heartbeat_at TEXT
-    ''', 'last_heartbeat_at');
-
-    await addColumn('''
-      ALTER TABLE download_tasks
-      ADD COLUMN last_progress_at TEXT
-    ''', 'last_progress_at');
-
-    await addColumn('''
-      ALTER TABLE download_tasks
-      ADD COLUMN resume_token TEXT
-    ''', 'resume_token');
-
-    await addColumn('''
-      ALTER TABLE download_tasks
-      ADD COLUMN retry_count INTEGER DEFAULT 0
-    ''', 'retry_count');
-
-    await addColumn('''
-      ALTER TABLE download_tasks
-      ADD COLUMN last_error TEXT
-    ''', 'last_error');
-
-    await addColumn('''
-      ALTER TABLE download_tasks
-      ADD COLUMN user_paused INTEGER DEFAULT 0
-    ''', 'user_paused');
+    await _addColumnIfMissing(
+      db,
+      'download_tasks',
+      'last_heartbeat_at',
+      'TEXT',
+    );
+    await _addColumnIfMissing(db, 'download_tasks', 'last_progress_at', 'TEXT');
+    await _addColumnIfMissing(db, 'download_tasks', 'resume_token', 'TEXT');
+    await _addColumnIfMissing(
+      db,
+      'download_tasks',
+      'retry_count',
+      'INTEGER DEFAULT 0',
+    );
+    await _addColumnIfMissing(db, 'download_tasks', 'last_error', 'TEXT');
+    await _addColumnIfMissing(
+      db,
+      'download_tasks',
+      'user_paused',
+      'INTEGER DEFAULT 0',
+    );
   }
 
   Future<void> _upgradeToV5(Database db) async {
     AppLogger.info('AppDatabase', '升级数据库到 V5：消除下载状态冗余');
 
-    final orphanTasks = await db.rawQuery(
-      'SELECT * FROM download_tasks WHERE track_id IS NULL',
-    );
+    if (await _tableExists(db, 'download_tasks') &&
+        await _tableExists(db, 'tracks')) {
+      final dtCols = await _getTableColumns(db, 'download_tasks');
+      final trackCols = await _getTableColumns(db, 'tracks');
+      if (dtCols.contains('track_id') &&
+          dtCols.contains('bvid') &&
+          trackCols.contains('source_id')) {
+        final orphanTasks = await db.rawQuery(
+          'SELECT * FROM download_tasks WHERE track_id IS NULL',
+        );
 
-    for (final task in orphanTasks) {
-      final bvid = task['bvid'] as String?;
-      if (bvid == null) continue;
+        for (final task in orphanTasks) {
+          final bvid = task['bvid'] as String?;
+          if (bvid == null || bvid.isEmpty) continue;
 
-      int trackId;
-      final existing = await db.query(
-        'tracks',
-        where: 'source_id = ?',
-        whereArgs: [bvid],
-        limit: 1,
-      );
+          int trackId;
+          final existing = await db.query(
+            'tracks',
+            where: 'source_id = ?',
+            whereArgs: [bvid],
+            limit: 1,
+          );
 
-      if (existing.isNotEmpty) {
-        trackId = existing.first['id'] as int;
-      } else {
-        trackId = await db.insert('tracks', {
-          'source_id': bvid,
-          'source_type': 'bilibili',
-          'title': task['title'] ?? bvid,
-          'artist': task['artist'],
-          'cover_url': task['cover_url'],
-          'bvid': bvid,
-          'created_at': DateTime.now().toIso8601String(),
-          'updated_at': DateTime.now().toIso8601String(),
-        });
+          if (existing.isNotEmpty) {
+            trackId = existing.first['id'] as int;
+          } else {
+            final now = DateTime.now().toIso8601String();
+            final insertData = <String, dynamic>{
+              'source_id': bvid,
+              'source_type': 'bilibili',
+              'title': task['title'] ?? bvid,
+              if (trackCols.contains('artist')) 'artist': task['artist'],
+              if (trackCols.contains('cover_url'))
+                'cover_url': task['cover_url'],
+              if (trackCols.contains('bvid')) 'bvid': bvid,
+              if (trackCols.contains('created_at')) 'created_at': now,
+              if (trackCols.contains('updated_at')) 'updated_at': now,
+            };
+            trackId = await db.insert('tracks', insertData);
+          }
+
+          await db.update(
+            'download_tasks',
+            {'track_id': trackId},
+            where: 'id = ?',
+            whereArgs: [task['id']],
+          );
+        }
       }
-
-      await db.update(
-        'download_tasks',
-        {'track_id': trackId},
-        where: 'id = ?',
-        whereArgs: [task['id']],
-      );
     }
 
+    if (!await _tableExists(db, 'tracks')) return;
+    final cols = await _getTableColumns(db, 'tracks');
+
+    await db.execute('DROP TABLE IF EXISTS tracks_new');
     await db.execute('''
       CREATE TABLE tracks_new (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -463,31 +498,57 @@ class AppDatabase {
       )
     ''');
 
-    await db.execute('''
-      INSERT INTO tracks_new 
-      SELECT id, source_id, source_type, title, artist, album, duration,
-             cover_url, cover_blob, bvid, uploader, uploader_mid, play_count,
-             local_path, is_downloaded, is_favorite, local_play_count,
-             last_played_at, position, playlist_id, added_at, updated_at,
-             created_at, synced_at
-      FROM tracks
-    ''');
+    final selectCols = [
+      _selectColumnExpr(cols, 'id'),
+      _selectColumnExpr(cols, 'source_id'),
+      _selectColumnExpr(
+        cols,
+        'source_type',
+        fallback: "'bilibili'",
+        coalesceFallback: "'bilibili'",
+      ),
+      _selectColumnExpr(cols, 'title', fallback: "''", coalesceFallback: "''"),
+      _selectColumnExpr(cols, 'artist'),
+      _selectColumnExpr(cols, 'album'),
+      _selectColumnExpr(cols, 'duration'),
+      _selectColumnExpr(cols, 'cover_url'),
+      _selectColumnExpr(cols, 'cover_blob'),
+      _selectColumnExpr(cols, 'bvid'),
+      _selectColumnExpr(cols, 'uploader'),
+      _selectColumnExpr(cols, 'uploader_mid'),
+      _selectColumnExpr(cols, 'play_count'),
+      _selectColumnExpr(cols, 'local_path'),
+      _selectColumnExpr(cols, 'is_downloaded', fallback: '0'),
+      _selectColumnExpr(cols, 'is_favorite', fallback: '0'),
+      _selectColumnExpr(cols, 'local_play_count', fallback: '0'),
+      _selectColumnExpr(cols, 'last_played_at'),
+      _selectColumnExpr(cols, 'position'),
+      _selectColumnExpr(cols, 'playlist_id'),
+      _selectColumnExpr(cols, 'added_at'),
+      _selectColumnExpr(cols, 'updated_at'),
+      _selectColumnExpr(cols, 'created_at'),
+      _selectColumnExpr(cols, 'synced_at'),
+    ].join(', ');
+
+    await db.execute('INSERT INTO tracks_new SELECT $selectCols FROM tracks');
 
     await db.execute('DROP TABLE tracks');
     await db.execute('ALTER TABLE tracks_new RENAME TO tracks');
 
-    await db.execute('CREATE INDEX idx_tracks_source_id ON tracks(source_id)');
     await db.execute(
-      'CREATE INDEX idx_tracks_source_type ON tracks(source_type)',
+      'CREATE INDEX IF NOT EXISTS idx_tracks_source_id ON tracks(source_id)',
     );
     await db.execute(
-      'CREATE INDEX idx_tracks_is_downloaded ON tracks(is_downloaded)',
+      'CREATE INDEX IF NOT EXISTS idx_tracks_source_type ON tracks(source_type)',
     );
     await db.execute(
-      'CREATE INDEX idx_tracks_is_favorite ON tracks(is_favorite)',
+      'CREATE INDEX IF NOT EXISTS idx_tracks_is_downloaded ON tracks(is_downloaded)',
     );
     await db.execute(
-      'CREATE INDEX idx_tracks_playlist ON tracks(playlist_id, position)',
+      'CREATE INDEX IF NOT EXISTS idx_tracks_is_favorite ON tracks(is_favorite)',
+    );
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_tracks_playlist ON tracks(playlist_id, position)',
     );
 
     AppLogger.info('AppDatabase', 'V5 迁移完成');
@@ -498,9 +559,9 @@ class AppDatabase {
     AppLogger.info('AppDatabase', '升级数据库到 V6：添加 playlists 和 playlist_items 表');
 
     try {
-      // 1. 创建 playlists 表
+      // 1. 创建 playlists 表（若不存在）
       await db.execute('''
-        CREATE TABLE playlists (
+        CREATE TABLE IF NOT EXISTS playlists (
           id INTEGER PRIMARY KEY AUTOINCREMENT,
           server_id TEXT,
           name TEXT NOT NULL,
@@ -517,11 +578,10 @@ class AppDatabase {
           synced_at TEXT
         )
       ''');
-      AppLogger.info('AppDatabase', '创建 playlists 表成功');
 
-      // 2. 创建 playlist_items 表
+      // 2. 创建 playlist_items 表（若不存在）
       await db.execute('''
-        CREATE TABLE playlist_items (
+        CREATE TABLE IF NOT EXISTS playlist_items (
           id INTEGER PRIMARY KEY AUTOINCREMENT,
           playlist_id INTEGER NOT NULL,
           track_id INTEGER NOT NULL,
@@ -532,70 +592,81 @@ class AppDatabase {
           UNIQUE(playlist_id, track_id)
         )
       ''');
-      AppLogger.info('AppDatabase', '创建 playlist_items 表成功');
 
       // 3. 创建索引
-      await db.execute('CREATE INDEX idx_playlists_type ON playlists(type)');
       await db.execute(
-        'CREATE INDEX idx_playlists_system_type ON playlists(system_type)',
+        'CREATE INDEX IF NOT EXISTS idx_playlists_type ON playlists(type)',
       );
       await db.execute(
-        'CREATE INDEX idx_playlist_items_playlist ON playlist_items(playlist_id, position)',
+        'CREATE INDEX IF NOT EXISTS idx_playlists_system_type ON playlists(system_type)',
       );
       await db.execute(
-        'CREATE INDEX idx_playlist_items_track ON playlist_items(track_id)',
+        'CREATE INDEX IF NOT EXISTS idx_playlist_items_playlist ON playlist_items(playlist_id, position)',
       );
-      AppLogger.info('AppDatabase', '创建索引成功');
+      await db.execute(
+        'CREATE INDEX IF NOT EXISTS idx_playlist_items_track ON playlist_items(track_id)',
+      );
 
-      // 4. 迁移现有 tracks 表中的歌单关联数据
-      final existingPlaylists = await db.rawQuery('''
-        SELECT DISTINCT playlist_id FROM tracks WHERE playlist_id IS NOT NULL
-      ''');
+      if (!await _tableExists(db, 'tracks')) return;
+      final trackCols = await _getTableColumns(db, 'tracks');
+      final playlistCols = await _getTableColumns(db, 'playlists');
 
-      AppLogger.info('AppDatabase', '发现 ${existingPlaylists.length} 个歌单需要迁移');
-
-      for (final row in existingPlaylists) {
-        final playlistId = row['playlist_id'] as String;
-
-        // 为每个歌单创建记录
-        final playlistDbId = await db.insert('playlists', {
-          'server_id': playlistId,
-          'name': '导入的歌单 $playlistId',
-          'type': 'user',
-          'created_at': DateTime.now().toIso8601String(),
-        });
-
-        // 查询该歌单下的所有歌曲
-        final tracksInPlaylist = await db.query(
-          'tracks',
-          where: 'playlist_id = ?',
-          whereArgs: [playlistId],
-          orderBy: 'position ASC',
-        );
+      // 4. 仅当 tracks 表存在 playlist_id 列时迁移歌单关联数据
+      if (trackCols.contains('playlist_id')) {
+        final existingPlaylists = await db.rawQuery('''
+          SELECT DISTINCT playlist_id FROM tracks WHERE playlist_id IS NOT NULL
+        ''');
 
         AppLogger.info(
           'AppDatabase',
-          '歌单 $playlistId 有 ${tracksInPlaylist.length} 首歌曲',
+          '发现 ${existingPlaylists.length} 个歌单需要迁移',
         );
 
-        // 创建歌单项关联记录
-        for (var i = 0; i < tracksInPlaylist.length; i++) {
-          final track = tracksInPlaylist[i];
-          await db.insert('playlist_items', {
-            'playlist_id': playlistDbId,
-            'track_id': track['id'],
-            'position': i,
-            'added_at': track['added_at'] ?? DateTime.now().toIso8601String(),
-          });
+        for (final row in existingPlaylists) {
+          final playlistId = row['playlist_id']?.toString();
+          if (playlistId == null || playlistId.isEmpty) continue;
+
+          final tracksInPlaylist = await db.query(
+            'tracks',
+            where: 'playlist_id = ?',
+            whereArgs: [playlistId],
+            orderBy: trackCols.contains('position') ? 'position ASC' : 'id ASC',
+          );
+
+          final now = DateTime.now().toIso8601String();
+          final playlistData = <String, dynamic>{
+            if (playlistCols.contains('server_id')) 'server_id': playlistId,
+            'name': '导入的歌单 $playlistId',
+            if (playlistCols.contains('type')) 'type': 'user',
+            if (playlistCols.contains('item_count'))
+              'item_count': tracksInPlaylist.length,
+            'created_at': now,
+            if (playlistCols.contains('updated_at')) 'updated_at': now,
+          };
+
+          final playlistDbId = await db.insert('playlists', playlistData);
+
+          for (var i = 0; i < tracksInPlaylist.length; i++) {
+            final track = tracksInPlaylist[i];
+            await db.insert(
+              'playlist_items',
+              {
+                'playlist_id': playlistDbId,
+                'track_id': track['id'],
+                'position': i,
+                'added_at': (trackCols.contains('added_at')
+                        ? track['added_at']
+                        : null) ??
+                    now,
+              },
+              conflictAlgorithm: ConflictAlgorithm.ignore,
+            );
+          }
         }
       }
 
       // 5. 重建 tracks 表（移除 playlist_id 和 position 字段）
-      AppLogger.info(
-        'AppDatabase',
-        '重建 tracks 表（移除 playlist_id 和 position 字段）',
-      );
-
+      await db.execute('DROP TABLE IF EXISTS tracks_new');
       await db.execute('''
         CREATE TABLE tracks_new (
           id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -623,32 +694,57 @@ class AppDatabase {
         )
       ''');
 
-      // 复制数据到新表
-      await db.execute('''
-        INSERT INTO tracks_new
-        SELECT id, source_id, source_type, title, artist, album, duration,
-               cover_url, cover_blob, bvid, uploader, uploader_mid, play_count,
-               local_path, is_downloaded, is_favorite, local_play_count,
-               last_played_at, added_at, updated_at, created_at, synced_at
-        FROM tracks
-      ''');
+      final selectCols = [
+        _selectColumnExpr(trackCols, 'id'),
+        _selectColumnExpr(trackCols, 'source_id'),
+        _selectColumnExpr(
+          trackCols,
+          'source_type',
+          fallback: "'bilibili'",
+          coalesceFallback: "'bilibili'",
+        ),
+        _selectColumnExpr(
+          trackCols,
+          'title',
+          fallback: "''",
+          coalesceFallback: "''",
+        ),
+        _selectColumnExpr(trackCols, 'artist'),
+        _selectColumnExpr(trackCols, 'album'),
+        _selectColumnExpr(trackCols, 'duration'),
+        _selectColumnExpr(trackCols, 'cover_url'),
+        _selectColumnExpr(trackCols, 'cover_blob'),
+        _selectColumnExpr(trackCols, 'bvid'),
+        _selectColumnExpr(trackCols, 'uploader'),
+        _selectColumnExpr(trackCols, 'uploader_mid'),
+        _selectColumnExpr(trackCols, 'play_count'),
+        _selectColumnExpr(trackCols, 'local_path'),
+        _selectColumnExpr(trackCols, 'is_downloaded', fallback: '0'),
+        _selectColumnExpr(trackCols, 'is_favorite', fallback: '0'),
+        _selectColumnExpr(trackCols, 'local_play_count', fallback: '0'),
+        _selectColumnExpr(trackCols, 'last_played_at'),
+        _selectColumnExpr(trackCols, 'added_at'),
+        _selectColumnExpr(trackCols, 'updated_at'),
+        _selectColumnExpr(trackCols, 'created_at'),
+        _selectColumnExpr(trackCols, 'synced_at'),
+      ].join(', ');
 
-      // 删除旧表并重命名
+      await db.execute('INSERT INTO tracks_new SELECT $selectCols FROM tracks');
+
       await db.execute('DROP TABLE tracks');
       await db.execute('ALTER TABLE tracks_new RENAME TO tracks');
 
-      // 重建索引
       await db.execute(
-        'CREATE INDEX idx_tracks_source_id ON tracks(source_id)',
+        'CREATE INDEX IF NOT EXISTS idx_tracks_source_id ON tracks(source_id)',
       );
       await db.execute(
-        'CREATE INDEX idx_tracks_source_type ON tracks(source_type)',
+        'CREATE INDEX IF NOT EXISTS idx_tracks_source_type ON tracks(source_type)',
       );
       await db.execute(
-        'CREATE INDEX idx_tracks_is_downloaded ON tracks(is_downloaded)',
+        'CREATE INDEX IF NOT EXISTS idx_tracks_is_downloaded ON tracks(is_downloaded)',
       );
       await db.execute(
-        'CREATE INDEX idx_tracks_is_favorite ON tracks(is_favorite)',
+        'CREATE INDEX IF NOT EXISTS idx_tracks_is_favorite ON tracks(is_favorite)',
       );
 
       AppLogger.info('AppDatabase', 'V6 迁移完成');
@@ -661,65 +757,185 @@ class AppDatabase {
   Future<void> _upgradeToV9(Database db) async {
     AppLogger.info('AppDatabase', '升级数据库到 V9：删除服务端同步字段');
 
-    await db.execute('''
-      CREATE TABLE tracks_new (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        source_id TEXT NOT NULL UNIQUE,
-        source_type TEXT NOT NULL,
-        title TEXT NOT NULL,
-        artist TEXT,
-        album TEXT,
-        duration INTEGER,
-        cover_url TEXT,
-        cover_blob BLOB,
-        bvid TEXT,
-        uploader TEXT,
-        uploader_mid TEXT,
-        play_count INTEGER,
-        local_path TEXT,
-        is_downloaded INTEGER DEFAULT 0,
-        download_status TEXT DEFAULT '',
-        download_progress INTEGER DEFAULT 0,
-        is_favorite INTEGER DEFAULT 0,
-        local_play_count INTEGER DEFAULT 0,
-        last_played_at TEXT,
-        position INTEGER,
-        playlist_id TEXT,
-        added_at TEXT,
-        updated_at TEXT,
-        created_at TEXT
-      )
-    ''');
+    if (await _tableExists(db, 'tracks')) {
+      final trackCols = await _getTableColumns(db, 'tracks');
+
+      await db.execute('DROP TABLE IF EXISTS tracks_new');
+      await db.execute('''
+        CREATE TABLE tracks_new (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          source_id TEXT NOT NULL UNIQUE,
+          source_type TEXT NOT NULL,
+          title TEXT NOT NULL,
+          artist TEXT,
+          album TEXT,
+          duration INTEGER,
+          cover_url TEXT,
+          cover_blob BLOB,
+          bvid TEXT,
+          uploader TEXT,
+          uploader_mid TEXT,
+          play_count INTEGER,
+          local_path TEXT,
+          is_downloaded INTEGER DEFAULT 0,
+          download_status TEXT DEFAULT '',
+          download_progress INTEGER DEFAULT 0,
+          is_favorite INTEGER DEFAULT 0,
+          local_play_count INTEGER DEFAULT 0,
+          last_played_at TEXT,
+          position INTEGER,
+          playlist_id TEXT,
+          added_at TEXT,
+          updated_at TEXT,
+          created_at TEXT
+        )
+      ''');
+
+      final selectTrackCols = [
+        _selectColumnExpr(trackCols, 'id'),
+        _selectColumnExpr(trackCols, 'source_id'),
+        _selectColumnExpr(
+          trackCols,
+          'source_type',
+          fallback: "'bilibili'",
+          coalesceFallback: "'bilibili'",
+        ),
+        _selectColumnExpr(
+          trackCols,
+          'title',
+          fallback: "''",
+          coalesceFallback: "''",
+        ),
+        _selectColumnExpr(trackCols, 'artist'),
+        _selectColumnExpr(trackCols, 'album'),
+        _selectColumnExpr(trackCols, 'duration'),
+        _selectColumnExpr(trackCols, 'cover_url'),
+        _selectColumnExpr(trackCols, 'cover_blob'),
+        _selectColumnExpr(trackCols, 'bvid'),
+        _selectColumnExpr(trackCols, 'uploader'),
+        _selectColumnExpr(trackCols, 'uploader_mid'),
+        _selectColumnExpr(trackCols, 'play_count'),
+        _selectColumnExpr(trackCols, 'local_path'),
+        _selectColumnExpr(trackCols, 'is_downloaded', fallback: '0'),
+        _selectColumnExpr(
+          trackCols,
+          'download_status',
+          fallback: "''",
+          coalesceFallback: "''",
+        ),
+        _selectColumnExpr(trackCols, 'download_progress', fallback: '0'),
+        _selectColumnExpr(trackCols, 'is_favorite', fallback: '0'),
+        _selectColumnExpr(trackCols, 'local_play_count', fallback: '0'),
+        _selectColumnExpr(trackCols, 'last_played_at'),
+        _selectColumnExpr(trackCols, 'position'),
+        _selectColumnExpr(trackCols, 'playlist_id'),
+        _selectColumnExpr(trackCols, 'added_at'),
+        _selectColumnExpr(trackCols, 'updated_at'),
+        _selectColumnExpr(trackCols, 'created_at'),
+      ].join(', ');
+
+      await db.execute(
+        'INSERT INTO tracks_new SELECT $selectTrackCols FROM tracks',
+      );
+
+      await db.execute('DROP TABLE tracks');
+      await db.execute('ALTER TABLE tracks_new RENAME TO tracks');
+
+      await db.execute(
+        'CREATE INDEX IF NOT EXISTS idx_tracks_source_id ON tracks(source_id)',
+      );
+      await db.execute(
+        'CREATE INDEX IF NOT EXISTS idx_tracks_source_type ON tracks(source_type)',
+      );
+      await db.execute(
+        'CREATE INDEX IF NOT EXISTS idx_tracks_is_downloaded ON tracks(is_downloaded)',
+      );
+      await db.execute(
+        'CREATE INDEX IF NOT EXISTS idx_tracks_is_favorite ON tracks(is_favorite)',
+      );
+      await db.execute(
+        'CREATE INDEX IF NOT EXISTS idx_tracks_playlist ON tracks(playlist_id, position)',
+      );
+    }
+
+    if (await _tableExists(db, 'playlists')) {
+      final plCols = await _getTableColumns(db, 'playlists');
+      final nowLiteral = "'${DateTime.now().toIso8601String()}'";
+
+      await db.execute('DROP TABLE IF EXISTS playlists_new');
+      await db.execute('''
+        CREATE TABLE playlists_new (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          name TEXT NOT NULL,
+          description TEXT,
+          cover_url TEXT,
+          cover_blob BLOB,
+          type TEXT DEFAULT 'user',
+          system_type TEXT,
+          is_public INTEGER DEFAULT 0,
+          play_count INTEGER DEFAULT 0,
+          item_count INTEGER DEFAULT 0,
+          created_at TEXT NOT NULL,
+          updated_at TEXT
+        )
+      ''');
+
+      final selectPlaylistCols = [
+        _selectColumnExpr(plCols, 'id'),
+        _selectColumnExpr(
+          plCols,
+          'name',
+          fallback: "''",
+          coalesceFallback: "''",
+        ),
+        _selectColumnExpr(plCols, 'description'),
+        _selectColumnExpr(plCols, 'cover_url'),
+        _selectColumnExpr(plCols, 'cover_blob'),
+        _selectColumnExpr(
+          plCols,
+          'type',
+          fallback: "'user'",
+          coalesceFallback: "'user'",
+        ),
+        _selectColumnExpr(plCols, 'system_type'),
+        _selectColumnExpr(plCols, 'is_public', fallback: '0'),
+        _selectColumnExpr(plCols, 'play_count', fallback: '0'),
+        _selectColumnExpr(plCols, 'item_count', fallback: '0'),
+        _selectColumnExpr(
+          plCols,
+          'created_at',
+          fallback: nowLiteral,
+          coalesceFallback: nowLiteral,
+        ),
+        _selectColumnExpr(plCols, 'updated_at'),
+      ].join(', ');
+
+      await db.execute(
+        'INSERT INTO playlists_new SELECT $selectPlaylistCols FROM playlists',
+      );
+
+      await db.execute('DROP TABLE playlists');
+      await db.execute('ALTER TABLE playlists_new RENAME TO playlists');
+
+      await db.execute(
+        'CREATE INDEX IF NOT EXISTS idx_playlists_type ON playlists(type)',
+      );
+      await db.execute(
+        'CREATE INDEX IF NOT EXISTS idx_playlists_system_type ON playlists(system_type)',
+      );
+    }
+
+    AppLogger.info('AppDatabase', 'V9 迁移完成');
+  }
+
+  /// 升级到版本 10：确保 playlists/playlist_items 表存在
+  ///
+  /// 修复 v9 中 `_createDB` 缺少这两张表的问题。
+  Future<void> _upgradeToV10(Database db) async {
+    AppLogger.info('AppDatabase', '升级数据库到 V10：确保 playlists/playlist_items 表存在');
 
     await db.execute('''
-      INSERT INTO tracks_new
-      SELECT id, source_id, source_type, title, artist, album, duration,
-             cover_url, cover_blob, bvid, uploader, uploader_mid, play_count,
-             local_path, is_downloaded, download_status, download_progress,
-             is_favorite, local_play_count, last_played_at, position,
-             playlist_id, added_at, updated_at, created_at
-      FROM tracks
-    ''');
-
-    await db.execute('DROP TABLE tracks');
-    await db.execute('ALTER TABLE tracks_new RENAME TO tracks');
-
-    await db.execute('CREATE INDEX idx_tracks_source_id ON tracks(source_id)');
-    await db.execute(
-      'CREATE INDEX idx_tracks_source_type ON tracks(source_type)',
-    );
-    await db.execute(
-      'CREATE INDEX idx_tracks_is_downloaded ON tracks(is_downloaded)',
-    );
-    await db.execute(
-      'CREATE INDEX idx_tracks_is_favorite ON tracks(is_favorite)',
-    );
-    await db.execute(
-      'CREATE INDEX idx_tracks_playlist ON tracks(playlist_id, position)',
-    );
-
-    await db.execute('''
-      CREATE TABLE playlists_new (
+      CREATE TABLE IF NOT EXISTS playlists (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         name TEXT NOT NULL,
         description TEXT,
@@ -736,86 +952,41 @@ class AppDatabase {
     ''');
 
     await db.execute('''
-      INSERT INTO playlists_new
-      SELECT id, name, description, cover_url, cover_blob, type, system_type,
-             is_public, play_count, item_count, created_at, updated_at
-      FROM playlists
+      CREATE TABLE IF NOT EXISTS playlist_items (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        playlist_id INTEGER NOT NULL,
+        track_id INTEGER NOT NULL,
+        position INTEGER NOT NULL DEFAULT 0,
+        added_at TEXT NOT NULL,
+        FOREIGN KEY (playlist_id) REFERENCES playlists(id) ON DELETE CASCADE,
+        FOREIGN KEY (track_id) REFERENCES tracks(id) ON DELETE CASCADE,
+        UNIQUE(playlist_id, track_id)
+      )
     ''');
 
-    await db.execute('DROP TABLE playlists');
-    await db.execute('ALTER TABLE playlists_new RENAME TO playlists');
-
-    await db.execute('CREATE INDEX idx_playlists_type ON playlists(type)');
-    await db.execute(
-      'CREATE INDEX idx_playlists_system_type ON playlists(system_type)',
-    );
-
-    AppLogger.info('AppDatabase', 'V9 迁移完成');
-  }
-
-  /// 升级到版本 10：确保 playlists/playlist_items 表存在
-  ///
-  /// 修复 v9 中 `_createDB` 缺少这两张表的问题。
-  Future<void> _upgradeToV10(Database db) async {
-    AppLogger.info('AppDatabase', '升级数据库到 V10：确保 playlists/playlist_items 表存在');
-
-    // 创建 playlists 表（如果不存在）
-    try {
-      await db.execute('''
-        CREATE TABLE IF NOT EXISTS playlists (
-          id INTEGER PRIMARY KEY AUTOINCREMENT,
-          name TEXT NOT NULL,
-          description TEXT,
-          cover_url TEXT,
-          cover_blob BLOB,
-          type TEXT DEFAULT 'user',
-          system_type TEXT,
-          is_public INTEGER DEFAULT 0,
-          play_count INTEGER DEFAULT 0,
-          item_count INTEGER DEFAULT 0,
-          created_at TEXT NOT NULL,
-          updated_at TEXT
-        )
-      ''');
-      AppLogger.info('AppDatabase', 'playlists 表就绪');
-    } catch (e) {
-      AppLogger.error('AppDatabase', '创建 playlists 表失败: $e');
-      rethrow;
+    final plCols = await _getTableColumns(db, 'playlists');
+    if (plCols.contains('type')) {
+      await db.execute(
+        'CREATE INDEX IF NOT EXISTS idx_playlists_type ON playlists(type)',
+      );
+    }
+    if (plCols.contains('system_type')) {
+      await db.execute(
+        'CREATE INDEX IF NOT EXISTS idx_playlists_system_type ON playlists(system_type)',
+      );
     }
 
-    // 创建 playlist_items 表（如果不存在）
-    try {
-      await db.execute('''
-        CREATE TABLE IF NOT EXISTS playlist_items (
-          id INTEGER PRIMARY KEY AUTOINCREMENT,
-          playlist_id INTEGER NOT NULL,
-          track_id INTEGER NOT NULL,
-          position INTEGER NOT NULL DEFAULT 0,
-          added_at TEXT NOT NULL,
-          FOREIGN KEY (playlist_id) REFERENCES playlists(id) ON DELETE CASCADE,
-          FOREIGN KEY (track_id) REFERENCES tracks(id) ON DELETE CASCADE,
-          UNIQUE(playlist_id, track_id)
-        )
-      ''');
-      AppLogger.info('AppDatabase', 'playlist_items 表就绪');
-    } catch (e) {
-      AppLogger.error('AppDatabase', '创建 playlist_items 表失败: $e');
-      rethrow;
+    final piCols = await _getTableColumns(db, 'playlist_items');
+    if (piCols.contains('playlist_id') && piCols.contains('position')) {
+      await db.execute(
+        'CREATE INDEX IF NOT EXISTS idx_playlist_items_playlist ON playlist_items(playlist_id, position)',
+      );
     }
-
-    // 创建索引（如果不存在）
-    await db.execute(
-      'CREATE INDEX IF NOT EXISTS idx_playlists_type ON playlists(type)',
-    );
-    await db.execute(
-      'CREATE INDEX IF NOT EXISTS idx_playlists_system_type ON playlists(system_type)',
-    );
-    await db.execute(
-      'CREATE INDEX IF NOT EXISTS idx_playlist_items_playlist ON playlist_items(playlist_id, position)',
-    );
-    await db.execute(
-      'CREATE INDEX IF NOT EXISTS idx_playlist_items_track ON playlist_items(track_id)',
-    );
+    if (piCols.contains('track_id')) {
+      await db.execute(
+        'CREATE INDEX IF NOT EXISTS idx_playlist_items_track ON playlist_items(track_id)',
+      );
+    }
 
     AppLogger.info('AppDatabase', 'V10 迁移完成');
   }
@@ -823,65 +994,50 @@ class AppDatabase {
   /// 升级到版本 11：添加 cid 字段到 download_tasks 表（多P下载支持）
   Future<void> _upgradeToV11(Database db) async {
     AppLogger.info('AppDatabase', '升级数据库到 V11：添加 cid 字段');
+    if (!await _tableExists(db, 'download_tasks')) return;
 
-    try {
-      await db.execute('''
-        ALTER TABLE download_tasks
-        ADD COLUMN cid INTEGER
-      ''');
-      AppLogger.info('AppDatabase', '添加 cid 字段成功');
-    } catch (e) {
-      AppLogger.debug('AppDatabase', 'cid 字段可能已存在: $e');
-    }
+    await _addColumnIfMissing(db, 'download_tasks', 'cid', 'INTEGER');
   }
 
   /// 升级到版本 12：添加 album_title 字段到 download_tasks 表
   Future<void> _upgradeToV12(Database db) async {
-    AppLogger.info("AppDatabase", "升级数据库到 V12：添加 album_title 字段");
+    AppLogger.info('AppDatabase', '升级数据库到 V12：添加 album_title 字段');
+    if (!await _tableExists(db, 'download_tasks')) return;
 
-    try {
-      await db.execute("""
-        ALTER TABLE download_tasks
-        ADD COLUMN album_title TEXT
-      """);
-      AppLogger.info("AppDatabase", "添加 album_title 字段成功");
-    } catch (e) {
-      AppLogger.debug("AppDatabase", "album_title 字段可能已存在: $e");
-    }
+    await _addColumnIfMissing(db, 'download_tasks', 'album_title', 'TEXT');
   }
 
   /// 升级到版本 13：播放历史来源追踪 + 清理 nowPlaying
   Future<void> _upgradeToV13(Database db) async {
     AppLogger.info('AppDatabase', '升级数据库到 V13：播放历史来源追踪 + 清理 nowPlaying');
 
-    // 1. 添加 source_type 字段
-    try {
-      await db.execute('ALTER TABLE play_history ADD COLUMN source_type TEXT');
-    } catch (e) {
-      AppLogger.debug('AppDatabase', 'source_type 字段可能已存在: $e');
+    if (await _tableExists(db, 'play_history')) {
+      await _addColumnIfMissing(db, 'play_history', 'source_type', 'TEXT');
+      await _addColumnIfMissing(db, 'play_history', 'source_id', 'TEXT');
     }
 
-    // 2. 添加 source_id 字段
-    try {
-      await db.execute('ALTER TABLE play_history ADD COLUMN source_id TEXT');
-    } catch (e) {
-      AppLogger.debug('AppDatabase', 'source_id 字段可能已存在: $e');
-    }
-
-    // 3. 清理 now_playing 系统歌单及其关联项
-    final nowPlayingRows = await db.query(
-      'playlists',
-      where: 'system_type = ?',
-      whereArgs: ['now_playing'],
-    );
-    for (final row in nowPlayingRows) {
-      final id = row['id'] as int;
-      await db.delete(
-        'playlist_items',
-        where: 'playlist_id = ?',
-        whereArgs: [id],
-      );
-      await db.delete('playlists', where: 'id = ?', whereArgs: [id]);
+    // 清理 now_playing 系统歌单及其关联项
+    if (await _tableExists(db, 'playlists')) {
+      final plCols = await _getTableColumns(db, 'playlists');
+      if (plCols.contains('system_type')) {
+        final nowPlayingRows = await db.query(
+          'playlists',
+          where: 'system_type = ?',
+          whereArgs: ['now_playing'],
+        );
+        final hasPlaylistItems = await _tableExists(db, 'playlist_items');
+        for (final row in nowPlayingRows) {
+          final id = row['id'] as int;
+          if (hasPlaylistItems) {
+            await db.delete(
+              'playlist_items',
+              where: 'playlist_id = ?',
+              whereArgs: [id],
+            );
+          }
+          await db.delete('playlists', where: 'id = ?', whereArgs: [id]);
+        }
+      }
     }
     AppLogger.info('AppDatabase', 'V13 迁移完成');
   }
@@ -892,9 +1048,9 @@ class AppDatabase {
   /// 用于追踪 B 站在线源是否仍可访问。（双轴正交：file + online）
   Future<void> _upgradeToV14(Database db) async {
     AppLogger.info('AppDatabase', '升级数据库到 V14：添加在线源状态追踪');
-    final columns = (await db.rawQuery(
-      'PRAGMA table_info(tracks)',
-    )).map((column) => column['name']).toSet();
+    if (!await _tableExists(db, 'tracks')) return;
+
+    final columns = await _getTableColumns(db, 'tracks');
     if (!columns.contains('online_status')) {
       await db.execute('''
         ALTER TABLE tracks
@@ -913,47 +1069,250 @@ class AppDatabase {
 
     // 创建索引，方便查询需要验证的在线状态
     await db.execute('''
-        CREATE INDEX IF NOT EXISTS idx_tracks_online_status ON tracks(online_status)
-      ''');
+      CREATE INDEX IF NOT EXISTS idx_tracks_online_status ON tracks(online_status)
+    ''');
   }
 
-  /// 插入或更新 Track（UPSERT）
-  Future<int> insertOrUpdateTrack(Map<String, dynamic> track) async {
-    final db = await database;
+  /// 升级到版本 15：
+  /// 1. 为 play_history 添加 origin_id 字段，分离曲目 source_id 与播放来源 ID
+  /// 2. 回填 play_history 中缺失的 source_id（无法恢复的空行清理，避免 INNER JOIN 静默丢弃）
+  /// 3. 补充缺失的高频查询索引
+  Future<void> _upgradeToV15(Database db) async {
+    AppLogger.info('AppDatabase', '升级数据库到 V15：origin_id、回填 source_id 与补充索引');
 
-    // 兼容旧字段：V6 迁移后 tracks 表可能不含 position/playlist_id
-    track.remove('position');
-    track.remove('playlist_id');
+    if (await _tableExists(db, 'play_history')) {
+      await _addColumnIfMissing(db, 'play_history', 'origin_id', 'TEXT');
+      await _addColumnIfMissing(db, 'play_history', 'source_id', 'TEXT');
 
-    try {
-      // 先尝试更新
-      if (track['source_id'] != null) {
-        final existing = await db.query(
-          'tracks',
-          where: 'source_id = ?',
-          whereArgs: [track['source_id']],
-          limit: 1,
-        );
-
-        if (existing.isNotEmpty) {
-          final id = existing.first['id'] as int;
-          track['updated_at'] = DateTime.now().toIso8601String();
-          await db.update('tracks', track, where: 'id = ?', whereArgs: [id]);
-          AppLogger.info('AppDatabase', '更新 Track: $id - ${track['title']}');
-          return id;
+      final phCols = await _getTableColumns(db, 'play_history');
+      if (await _tableExists(db, 'tracks')) {
+        final trackCols = await _getTableColumns(db, 'tracks');
+        if (phCols.contains('track_id') &&
+            trackCols.contains('id') &&
+            trackCols.contains('source_id')) {
+          await db.execute('''
+            UPDATE play_history
+            SET source_id = (
+              SELECT t.source_id FROM tracks t WHERE t.id = play_history.track_id
+            )
+            WHERE (source_id IS NULL OR source_id = '') AND track_id IS NOT NULL
+          ''');
         }
       }
 
-      // 不存在则插入
-      track['created_at'] = DateTime.now().toIso8601String();
-      track['updated_at'] = DateTime.now().toIso8601String();
-      final id = await db.insert('tracks', track);
-      AppLogger.info('AppDatabase', '插入 Track: $id - ${track['title']}');
-      return id;
+      // 清理无法恢复 source_id 的孤儿历史记录
+      await db.execute(
+        "DELETE FROM play_history WHERE source_id IS NULL OR source_id = ''",
+      );
+
+      if (phCols.contains('source_id') && phCols.contains('played_at')) {
+        await db.execute(
+          'CREATE INDEX IF NOT EXISTS idx_play_history_source_played ON play_history(source_id, played_at)',
+        );
+      }
+    }
+
+    if (await _tableExists(db, 'download_tasks')) {
+      final dtCols = await _getTableColumns(db, 'download_tasks');
+      if (dtCols.contains('track_id')) {
+        await db.execute(
+          'CREATE INDEX IF NOT EXISTS idx_download_tasks_track_id ON download_tasks(track_id)',
+        );
+      }
+    }
+
+    if (await _tableExists(db, 'tracks')) {
+      final trackCols = await _getTableColumns(db, 'tracks');
+      if (trackCols.contains('updated_at')) {
+        await db.execute(
+          'CREATE INDEX IF NOT EXISTS idx_tracks_updated_at ON tracks(updated_at)',
+        );
+      }
+    }
+
+    AppLogger.info('AppDatabase', 'V15 迁移完成');
+  }
+
+  static const Set<String> _metadataStringColumns = {
+    'source_type',
+    'title',
+    'artist',
+    'album',
+    'cover_url',
+    'bvid',
+    'uploader',
+    'uploader_mid',
+  };
+
+  static const Set<String> _metadataPositiveIntColumns = {
+    'duration',
+    'play_count',
+  };
+
+  static const Set<String> _protectedStatusColumns = {
+    'is_favorite',
+    'is_downloaded',
+    'local_path',
+    'local_play_count',
+    'last_played_at',
+    'online_status',
+    'last_online_check_at',
+    'cover_blob',
+    'download_status',
+    'download_progress',
+  };
+
+  Map<String, dynamic> _buildSafeTrackUpdate({
+    required Map<String, dynamic> existing,
+    required Map<String, dynamic> incoming,
+    required String now,
+    required bool overwriteStatusFields,
+  }) {
+    final updateData = <String, dynamic>{'updated_at': now};
+    final sourceId = existing['source_id'] as String?;
+
+    for (final col in _metadataStringColumns) {
+      final value = incoming[col];
+      if (value is! String) continue;
+      final trimmed = value.trim();
+      if (trimmed.isEmpty) continue;
+      // 避免用退化的 bvid/source_id 覆盖已有真实标题
+      if (col == 'title' && sourceId != null && trimmed == sourceId) {
+        final existingTitle = existing['title'] as String?;
+        if (existingTitle != null &&
+            existingTitle.trim().isNotEmpty &&
+            existingTitle.trim() != sourceId) {
+          continue;
+        }
+      }
+      updateData[col] = value;
+    }
+
+    for (final col in _metadataPositiveIntColumns) {
+      final value = incoming[col];
+      if (value is int && value > 0) {
+        updateData[col] = value;
+      }
+    }
+
+    if (overwriteStatusFields) {
+      for (final col in _protectedStatusColumns) {
+        if (incoming.containsKey(col)) {
+          updateData[col] = incoming[col];
+        }
+      }
+    }
+
+    return updateData;
+  }
+
+  /// 在事务内安全执行 Track UPSERT（不修改调用方 Map，不覆写状态字段）
+  Future<int> insertOrUpdateTrackInTransaction(
+    Transaction txn,
+    Map<String, dynamic> track, {
+    bool overwriteStatusFields = false,
+  }) async {
+    final data = Map<String, dynamic>.from(track)
+      ..remove('id')
+      ..remove('position')
+      ..remove('playlist_id');
+    final now = DateTime.now().toIso8601String();
+    final sourceId = data['source_id'] as String?;
+
+    if (sourceId != null && sourceId.isNotEmpty) {
+      final existing = await txn.query(
+        'tracks',
+        where: 'source_id = ?',
+        whereArgs: [sourceId],
+        limit: 1,
+      );
+
+      if (existing.isNotEmpty) {
+        final row = existing.first;
+        final id = row['id'] as int;
+        final updateData = _buildSafeTrackUpdate(
+          existing: row,
+          incoming: data,
+          now: now,
+          overwriteStatusFields: overwriteStatusFields,
+        );
+        await txn.update('tracks', updateData, where: 'id = ?', whereArgs: [id]);
+        AppLogger.info(
+          'AppDatabase',
+          '更新 Track: $id - ${updateData['title'] ?? row['title']}',
+        );
+        return id;
+      }
+    }
+
+    data['created_at'] ??= now;
+    data['updated_at'] = now;
+    final id = await txn.insert('tracks', data);
+    AppLogger.info('AppDatabase', '插入 Track: $id - ${data['title']}');
+    return id;
+  }
+
+  /// 插入或更新 Track（UPSERT）
+  ///
+  /// 冲突时仅合并非空元数据，不会覆盖 is_favorite / is_downloaded / local_path /
+  /// local_play_count / online_status / cover_blob 等用户与状态字段，除非显式指定
+  /// [overwriteStatusFields] 为 true 或调用 [updateTrackStatus]。
+  Future<int> insertOrUpdateTrack(
+    Map<String, dynamic> track, {
+    bool overwriteStatusFields = false,
+  }) async {
+    final db = await database;
+    try {
+      return await db.transaction(
+        (txn) => insertOrUpdateTrackInTransaction(
+          txn,
+          track,
+          overwriteStatusFields: overwriteStatusFields,
+        ),
+      );
     } catch (e) {
       AppLogger.error('AppDatabase', '插入/更新 Track 失败: $e');
       rethrow;
     }
+  }
+
+  /// 显式更新 Track 状态/用户字段（与元数据 UPSERT 分离）
+  Future<void> updateTrackStatus(
+    int id, {
+    bool? isFavorite,
+    bool? isDownloaded,
+    String? localPath,
+    bool clearLocalPath = false,
+    String? onlineStatus,
+    DateTime? lastOnlineCheckAt,
+    List<int>? coverBlob,
+    int? localPlayCount,
+    DateTime? lastPlayedAt,
+    String? downloadStatus,
+    int? downloadProgress,
+  }) async {
+    final data = <String, dynamic>{};
+    if (isFavorite != null) data['is_favorite'] = isFavorite ? 1 : 0;
+    if (isDownloaded != null) data['is_downloaded'] = isDownloaded ? 1 : 0;
+    if (clearLocalPath) {
+      data['local_path'] = null;
+    } else if (localPath != null) {
+      data['local_path'] = localPath;
+    }
+    if (onlineStatus != null) data['online_status'] = onlineStatus;
+    if (lastOnlineCheckAt != null) {
+      data['last_online_check_at'] = lastOnlineCheckAt.toIso8601String();
+    }
+    if (coverBlob != null) data['cover_blob'] = coverBlob;
+    if (localPlayCount != null) data['local_play_count'] = localPlayCount;
+    if (lastPlayedAt != null) {
+      data['last_played_at'] = lastPlayedAt.toIso8601String();
+    }
+    if (downloadStatus != null) data['download_status'] = downloadStatus;
+    if (downloadProgress != null) data['download_progress'] = downloadProgress;
+
+    if (data.isEmpty) return;
+    await updateTrack(id, data);
   }
 
   /// 根据 ID 获取 Track
@@ -1022,8 +1381,9 @@ class AppDatabase {
   /// 更新 Track
   Future<void> updateTrack(int id, Map<String, dynamic> data) async {
     final db = await database;
-    data['updated_at'] = DateTime.now().toIso8601String();
-    await db.update('tracks', data, where: 'id = ?', whereArgs: [id]);
+    final payload = Map<String, dynamic>.from(data)
+      ..['updated_at'] = DateTime.now().toIso8601String();
+    await db.update('tracks', payload, where: 'id = ?', whereArgs: [id]);
   }
 
   /// 切换收藏状态
@@ -1047,9 +1407,11 @@ class AppDatabase {
   /// 插入下载任务
   Future<int> insertDownloadTask(Map<String, dynamic> task) async {
     final db = await database;
-    task['created_at'] = DateTime.now().toIso8601String();
-    task['updated_at'] = DateTime.now().toIso8601String();
-    final id = await db.insert('download_tasks', task);
+    final now = DateTime.now().toIso8601String();
+    final payload = Map<String, dynamic>.from(task)
+      ..['created_at'] = task['created_at'] ?? now
+      ..['updated_at'] = now;
+    final id = await db.insert('download_tasks', payload);
     AppLogger.info('AppDatabase', '插入下载任务: $id');
     return id;
   }
@@ -1066,15 +1428,27 @@ class AppDatabase {
     return maps.isNotEmpty ? maps.first : null;
   }
 
-  /// 根据 BVID 获取下载任务
-  Future<Map<String, dynamic>?> getDownloadTaskByBvid(String bvid) async {
+  /// 根据 BVID（及可选分 P cid）获取最新一条下载任务
+  Future<Map<String, dynamic>?> getDownloadTaskByBvid(
+    String bvid, {
+    int? cid,
+  }) async {
     final db = await database;
-    final maps = await db.query(
-      'download_tasks',
-      where: 'bvid = ?',
-      whereArgs: [bvid],
-      limit: 1,
-    );
+    final maps = cid != null
+        ? await db.query(
+            'download_tasks',
+            where: 'bvid = ? AND cid = ?',
+            whereArgs: [bvid, cid],
+            orderBy: 'id DESC',
+            limit: 1,
+          )
+        : await db.query(
+            'download_tasks',
+            where: 'bvid = ?',
+            whereArgs: [bvid],
+            orderBy: 'id DESC',
+            limit: 1,
+          );
     return maps.isNotEmpty ? maps.first : null;
   }
 
@@ -1100,8 +1474,9 @@ class AppDatabase {
   /// 更新下载任务
   Future<void> updateDownloadTask(int id, Map<String, dynamic> data) async {
     final db = await database;
-    data['updated_at'] = DateTime.now().toIso8601String();
-    await db.update('download_tasks', data, where: 'id = ?', whereArgs: [id]);
+    final payload = Map<String, dynamic>.from(data)
+      ..['updated_at'] = DateTime.now().toIso8601String();
+    await db.update('download_tasks', payload, where: 'id = ?', whereArgs: [id]);
   }
 
   /// 更新下载进度
@@ -1113,6 +1488,7 @@ class AppDatabase {
     await updateDownloadTask(id, {
       'downloaded_bytes': downloadedBytes,
       'total_bytes': totalBytes,
+      'last_progress_at': DateTime.now().toIso8601String(),
     });
   }
 
@@ -1146,8 +1522,9 @@ class AppDatabase {
   /// 插入播放历史
   Future<int> insertPlayHistory(Map<String, dynamic> history) async {
     final db = await database;
-    history['played_at'] = DateTime.now().toIso8601String();
-    return await db.insert('play_history', history);
+    final payload = Map<String, dynamic>.from(history)
+      ..['played_at'] = history['played_at'] ?? DateTime.now().toIso8601String();
+    return await db.insert('play_history', payload);
   }
 
   /// 获取最近播放

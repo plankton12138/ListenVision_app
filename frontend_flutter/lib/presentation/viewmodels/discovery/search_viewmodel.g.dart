@@ -42,7 +42,7 @@ final class SearchViewModelProvider
   SearchViewModel create() => SearchViewModel();
 }
 
-String _$searchViewModelHash() => r'fca46d61935566f3c80c9a94bb44bd2aa4f78b97';
+String _$searchViewModelHash() => r'68bcd67ea44ae01c6abf23b01c2326e474d7b4e7';
 
 /// 搜索 ViewModel
 ///

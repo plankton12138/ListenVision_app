@@ -1,13 +1,13 @@
-import 'package:listenvision/core/utils/permission_helper.dart';
-import 'dart:io';
-
+import 'package:flutter/foundation.dart' show kIsWeb;
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:go_router/go_router.dart';
 import 'package:listenvision/core/constants/app_constants.dart';
 import 'package:listenvision/core/state/state_utils.dart';
 import 'package:listenvision/models/download_task.dart';
 import 'package:listenvision/presentation/widgets/my_drawer.dart';
-import 'package:flutter/material.dart';
-import 'package:go_router/go_router.dart';
-import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
 import '../../viewmodels/system/download_viewmodel.dart';
@@ -73,7 +73,7 @@ class BackendDownloadPage extends ConsumerWidget {
             children: [
               const Icon(Icons.error_outline, size: 64, color: Colors.red),
               const SizedBox(height: 16),
-              Text(
+              const Text(
                 '加载失败',
                 style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
               ),
@@ -116,8 +116,18 @@ class BackendDownloadPage extends ConsumerWidget {
           if (downloads.any((t) => t.isCompleted))
             IconButton(
               icon: const Icon(Icons.clear_all),
-              onPressed: () {
-                ref.read(downloadViewModelProvider.notifier).clearCompleted();
+              onPressed: () async {
+                try {
+                  await ref
+                      .read(downloadViewModelProvider.notifier)
+                      .clearCompleted();
+                } catch (e) {
+                  if (context.mounted) {
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      SnackBar(content: Text('清空失败: $e')),
+                    );
+                  }
+                }
               },
               tooltip: '清空已完成',
             ),
@@ -192,7 +202,7 @@ class BackendDownloadPage extends ConsumerWidget {
 
   Widget _buildEmptyState() {
     return FutureBuilder<String>(
-      future: _getDownloadDirectory(),
+      future: _getDisplayDownloadDirectory(),
       builder: (context, snapshot) {
         final dirText = snapshot.data ?? '获取中...';
 
@@ -211,9 +221,13 @@ class BackendDownloadPage extends ConsumerWidget {
                 style: TextStyle(fontSize: 16, color: Colors.grey.shade600),
               ),
               const SizedBox(height: 8),
-              Text(
-                '默认下载目录: $dirText',
-                style: TextStyle(fontSize: 12, color: Colors.grey.shade500),
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 24),
+                child: Text(
+                  '默认下载目录: $dirText',
+                  style: TextStyle(fontSize: 12, color: Colors.grey.shade500),
+                  textAlign: TextAlign.center,
+                ),
               ),
             ],
           ),
@@ -222,24 +236,23 @@ class BackendDownloadPage extends ConsumerWidget {
     );
   }
 
-  /// 获取下载目录（用于显示）
-  Future<String> _getDownloadDirectory() async {
+  /// 获取默认下载目录用于展示（纯只读查询，绝不在此触发权限弹窗）
+  Future<String> _getDisplayDownloadDirectory() async {
+    if (kIsWeb) {
+      return '浏览器默认下载目录';
+    }
     try {
-      if (!await PermissionHelper.requestManageStoragePermission()) {
-        throw const FileSystemException('需要存储权限才能保存到下载目录');
-      }
       final downloadDir = await getDownloadsDirectory();
       if (downloadDir != null) {
-        return '${downloadDir.path}${Platform.pathSeparator}ListenVision';
+        return p.join(downloadDir.path, 'ListenVision');
       }
-    } catch (e) {
-      // ignore
+    } catch (_) {
+      // ignore and fall back
     }
-    // 降级显示
     try {
       final docDir = await getApplicationDocumentsDirectory();
-      return '${docDir.path}${Platform.pathSeparator}Downloads';
-    } catch (e) {
+      return p.join(docDir.path, 'Downloads');
+    } catch (_) {
       return '未知';
     }
   }
@@ -319,8 +332,12 @@ class _DownloadTaskTile extends ConsumerWidget {
           status: DownloadStatus.pending,
         );
 
+    final isOperating = ref.watch(
+      downloadViewModelProvider.select(
+        (s) => s.valueOrNull?.operatingTaskIds.contains(taskId) ?? false,
+      ),
+    );
     final notifier = ref.read(downloadViewModelProvider.notifier);
-    final isOperating = notifier.isOperating(taskId);
     final progress = notifier.getTaskProgress(taskId);
     final queuePosition = notifier.getQueuePosition(taskId);
 
@@ -464,11 +481,11 @@ class _DownloadTaskTile extends ConsumerWidget {
         statusColor = Colors.orange;
         break;
       case DownloadStatus.stalled:
-        statusText = '下载卡死，等待重试...';
+        statusText = '下载卡死，可点击重试';
         statusColor = Colors.deepOrange;
         break;
       case DownloadStatus.completed:
-        final file = task.savePath.split(Platform.pathSeparator).last;
+        final file = p.basename(task.savePath);
         statusText = '已完成: $file';
         statusColor = Colors.green;
         break;
@@ -508,7 +525,7 @@ class _DownloadTaskTile extends ConsumerWidget {
           children: [
             Expanded(
               child: LinearProgressIndicator(
-                value: progress / 100,
+                value: (progress / 100).clamp(0.0, 1.0),
                 minHeight: 6,
                 borderRadius: BorderRadius.circular(3),
                 backgroundColor: Colors.grey.shade200,
@@ -537,6 +554,22 @@ class _DownloadTaskTile extends ConsumerWidget {
     );
   }
 
+  /// 安全执行下载任务操作并统一捕获错误
+  Future<void> _runTaskAction(
+    BuildContext context,
+    Future<void> Function() action,
+  ) async {
+    try {
+      await action();
+    } catch (e) {
+      if (context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('操作失败: $e')),
+        );
+      }
+    }
+  }
+
   /// 操作按钮组
   Widget _buildActionButtons(
     BuildContext context,
@@ -561,13 +594,26 @@ class _DownloadTaskTile extends ConsumerWidget {
       return IconButton(
         icon: Icon(Icons.folder_open, color: Colors.green.shade600),
         onPressed: () {
-          ScaffoldMessenger.of(context).showSnackBar(
+          final messenger = ScaffoldMessenger.maybeOf(context);
+          messenger?.showSnackBar(
             SnackBar(
               content: Text('保存位置: ${task.savePath}'),
               action: SnackBarAction(
                 label: '复制',
-                onPressed: () {
-                  // 后续可接入剪贴板能力以提升桌面端体验
+                onPressed: () async {
+                  try {
+                    await Clipboard.setData(ClipboardData(text: task.savePath));
+                    messenger.showSnackBar(
+                      const SnackBar(
+                        content: Text('已复制路径到剪贴板'),
+                        duration: Duration(seconds: 1),
+                      ),
+                    );
+                  } catch (e) {
+                    messenger.showSnackBar(
+                      SnackBar(content: Text('复制失败: $e')),
+                    );
+                  }
                 },
               ),
             ),
@@ -577,21 +623,23 @@ class _DownloadTaskTile extends ConsumerWidget {
       );
     }
 
-    // 失败：显示重试和删除按钮
-    if (task.isFailed) {
+    // 失败或卡死：显示重试和删除按钮
+    if (task.isFailed || task.status == DownloadStatus.stalled) {
       return Row(
         mainAxisSize: MainAxisSize.min,
         children: [
           IconButton(
             icon: const Icon(Icons.refresh, color: Colors.orange),
-            onPressed: () => viewModel.resumeDownload(task.id!),
+            onPressed: () =>
+                _runTaskAction(context, () => viewModel.resumeDownload(task.id!)),
             tooltip: '重试',
             constraints: const BoxConstraints(minWidth: 36, minHeight: 36),
             padding: EdgeInsets.zero,
           ),
           IconButton(
             icon: const Icon(Icons.delete_outline, color: Colors.red),
-            onPressed: () => viewModel.deleteDownload(task.id!),
+            onPressed: () =>
+                _runTaskAction(context, () => viewModel.deleteDownload(task.id!)),
             tooltip: '删除',
             constraints: const BoxConstraints(minWidth: 36, minHeight: 36),
             padding: EdgeInsets.zero,
@@ -623,7 +671,8 @@ class _DownloadTaskTile extends ConsumerWidget {
           const SizedBox(width: 4),
           IconButton(
             icon: const Icon(Icons.cancel_outlined, color: Colors.grey),
-            onPressed: () => viewModel.cancelDownload(task.id!),
+            onPressed: () =>
+                _runTaskAction(context, () => viewModel.cancelDownload(task.id!)),
             tooltip: '取消',
             constraints: const BoxConstraints(minWidth: 36, minHeight: 36),
             padding: EdgeInsets.zero,
@@ -639,7 +688,8 @@ class _DownloadTaskTile extends ConsumerWidget {
         if (task.status == DownloadStatus.downloading)
           IconButton(
             icon: const Icon(Icons.pause, color: Colors.orange),
-            onPressed: () => viewModel.pauseDownload(task.id!),
+            onPressed: () =>
+                _runTaskAction(context, () => viewModel.pauseDownload(task.id!)),
             tooltip: '暂停',
             constraints: const BoxConstraints(minWidth: 36, minHeight: 36),
             padding: EdgeInsets.zero,
@@ -647,14 +697,16 @@ class _DownloadTaskTile extends ConsumerWidget {
         else if (task.status == DownloadStatus.paused)
           IconButton(
             icon: const Icon(Icons.play_arrow, color: Colors.green),
-            onPressed: () => viewModel.resumeDownload(task.id!),
+            onPressed: () =>
+                _runTaskAction(context, () => viewModel.resumeDownload(task.id!)),
             tooltip: '继续',
             constraints: const BoxConstraints(minWidth: 36, minHeight: 36),
             padding: EdgeInsets.zero,
           ),
         IconButton(
           icon: const Icon(Icons.delete_outline, color: Colors.red),
-          onPressed: () => viewModel.deleteDownload(task.id!),
+          onPressed: () =>
+              _runTaskAction(context, () => viewModel.deleteDownload(task.id!)),
           tooltip: '删除',
           constraints: const BoxConstraints(minWidth: 36, minHeight: 36),
           padding: EdgeInsets.zero,

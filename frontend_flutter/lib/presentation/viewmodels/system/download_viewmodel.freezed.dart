@@ -125,11 +125,11 @@ return error(_that);case _:
 /// }
 /// ```
 
-@optionalTypeArgs TResult maybeWhen<TResult extends Object?>({TResult Function()?  initial,TResult Function( List<DownloadTask> downloads)?  loaded,TResult Function( String message)?  error,required TResult orElse(),}) {final _that = this;
+@optionalTypeArgs TResult maybeWhen<TResult extends Object?>({TResult Function()?  initial,TResult Function( List<DownloadTask> downloads,  Set<int> operatingTaskIds)?  loaded,TResult Function( String message)?  error,required TResult orElse(),}) {final _that = this;
 switch (_that) {
 case DownloadModelStateInitial() when initial != null:
 return initial();case DownloadModelStateLoaded() when loaded != null:
-return loaded(_that.downloads);case DownloadModelStateError() when error != null:
+return loaded(_that.downloads,_that.operatingTaskIds);case DownloadModelStateError() when error != null:
 return error(_that.message);case _:
   return orElse();
 
@@ -148,11 +148,11 @@ return error(_that.message);case _:
 /// }
 /// ```
 
-@optionalTypeArgs TResult when<TResult extends Object?>({required TResult Function()  initial,required TResult Function( List<DownloadTask> downloads)  loaded,required TResult Function( String message)  error,}) {final _that = this;
+@optionalTypeArgs TResult when<TResult extends Object?>({required TResult Function()  initial,required TResult Function( List<DownloadTask> downloads,  Set<int> operatingTaskIds)  loaded,required TResult Function( String message)  error,}) {final _that = this;
 switch (_that) {
 case DownloadModelStateInitial():
 return initial();case DownloadModelStateLoaded():
-return loaded(_that.downloads);case DownloadModelStateError():
+return loaded(_that.downloads,_that.operatingTaskIds);case DownloadModelStateError():
 return error(_that.message);case _:
   throw StateError('Unexpected subclass');
 
@@ -170,11 +170,11 @@ return error(_that.message);case _:
 /// }
 /// ```
 
-@optionalTypeArgs TResult? whenOrNull<TResult extends Object?>({TResult? Function()?  initial,TResult? Function( List<DownloadTask> downloads)?  loaded,TResult? Function( String message)?  error,}) {final _that = this;
+@optionalTypeArgs TResult? whenOrNull<TResult extends Object?>({TResult? Function()?  initial,TResult? Function( List<DownloadTask> downloads,  Set<int> operatingTaskIds)?  loaded,TResult? Function( String message)?  error,}) {final _that = this;
 switch (_that) {
 case DownloadModelStateInitial() when initial != null:
 return initial();case DownloadModelStateLoaded() when loaded != null:
-return loaded(_that.downloads);case DownloadModelStateError() when error != null:
+return loaded(_that.downloads,_that.operatingTaskIds);case DownloadModelStateError() when error != null:
 return error(_that.message);case _:
   return null;
 
@@ -219,7 +219,7 @@ String toString() {
 
 
 class DownloadModelStateLoaded implements DownloadModelState {
-  const DownloadModelStateLoaded({required final  List<DownloadTask> downloads}): _downloads = downloads;
+  const DownloadModelStateLoaded({required final  List<DownloadTask> downloads, final  Set<int> operatingTaskIds = const <int>{}}): _downloads = downloads,_operatingTaskIds = operatingTaskIds;
   
 
  final  List<DownloadTask> _downloads;
@@ -227,6 +227,13 @@ class DownloadModelStateLoaded implements DownloadModelState {
   if (_downloads is EqualUnmodifiableListView) return _downloads;
   // ignore: implicit_dynamic_type
   return EqualUnmodifiableListView(_downloads);
+}
+
+ final  Set<int> _operatingTaskIds;
+@JsonKey() Set<int> get operatingTaskIds {
+  if (_operatingTaskIds is EqualUnmodifiableSetView) return _operatingTaskIds;
+  // ignore: implicit_dynamic_type
+  return EqualUnmodifiableSetView(_operatingTaskIds);
 }
 
 
@@ -240,16 +247,16 @@ $DownloadModelStateLoadedCopyWith<DownloadModelStateLoaded> get copyWith => _$Do
 
 @override
 bool operator ==(Object other) {
-  return identical(this, other) || (other.runtimeType == runtimeType&&other is DownloadModelStateLoaded&&const DeepCollectionEquality().equals(other._downloads, _downloads));
+  return identical(this, other) || (other.runtimeType == runtimeType&&other is DownloadModelStateLoaded&&const DeepCollectionEquality().equals(other._downloads, _downloads)&&const DeepCollectionEquality().equals(other._operatingTaskIds, _operatingTaskIds));
 }
 
 
 @override
-int get hashCode => Object.hash(runtimeType,const DeepCollectionEquality().hash(_downloads));
+int get hashCode => Object.hash(runtimeType,const DeepCollectionEquality().hash(_downloads),const DeepCollectionEquality().hash(_operatingTaskIds));
 
 @override
 String toString() {
-  return 'DownloadModelState.loaded(downloads: $downloads)';
+  return 'DownloadModelState.loaded(downloads: $downloads, operatingTaskIds: $operatingTaskIds)';
 }
 
 
@@ -260,7 +267,7 @@ abstract mixin class $DownloadModelStateLoadedCopyWith<$Res> implements $Downloa
   factory $DownloadModelStateLoadedCopyWith(DownloadModelStateLoaded value, $Res Function(DownloadModelStateLoaded) _then) = _$DownloadModelStateLoadedCopyWithImpl;
 @useResult
 $Res call({
- List<DownloadTask> downloads
+ List<DownloadTask> downloads, Set<int> operatingTaskIds
 });
 
 
@@ -277,10 +284,11 @@ class _$DownloadModelStateLoadedCopyWithImpl<$Res>
 
 /// Create a copy of DownloadModelState
 /// with the given fields replaced by the non-null parameter values.
-@pragma('vm:prefer-inline') $Res call({Object? downloads = null,}) {
+@pragma('vm:prefer-inline') $Res call({Object? downloads = null,Object? operatingTaskIds = null,}) {
   return _then(DownloadModelStateLoaded(
 downloads: null == downloads ? _self._downloads : downloads // ignore: cast_nullable_to_non_nullable
-as List<DownloadTask>,
+as List<DownloadTask>,operatingTaskIds: null == operatingTaskIds ? _self._operatingTaskIds : operatingTaskIds // ignore: cast_nullable_to_non_nullable
+as Set<int>,
   ));
 }
 

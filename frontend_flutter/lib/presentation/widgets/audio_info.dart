@@ -51,7 +51,7 @@ class AudioInfo extends ConsumerWidget {
   /// 但不同比例封面不会改变标题和控制区的布局位置。
   Widget _buildAlbumArt(BuildContext context, playerState) {
     return Container(
-      height: MediaQuery.of(context).size.height * 0.35,
+      height: MediaQuery.sizeOf(context).height * 0.35,
       alignment: Alignment.center,
       padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 8),
       child: _buildAlbumArtContent(context, playerState),

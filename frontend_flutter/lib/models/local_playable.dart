@@ -53,7 +53,12 @@ class LocalPlayable extends PlayableAudio {
   bool get isOnline => false;
 
   @override
-  String get url => _audio.url ?? _audio.filePath;
+  String get url {
+    if (_audio.url != null && _audio.url!.startsWith('blob:')) {
+      return _audio.url!;
+    }
+    return _audio.filePath;
+  }
 
   @override
   Map<String, dynamic> toMap() {
@@ -65,4 +70,13 @@ class LocalPlayable extends PlayableAudio {
 
   /// 获取原始 LocalAudio
   LocalAudio get original => _audio;
+
+  @override
+  bool operator ==(Object other) {
+    if (identical(this, other)) return true;
+    return other is LocalPlayable && other.id == id;
+  }
+
+  @override
+  int get hashCode => id.hashCode;
 }

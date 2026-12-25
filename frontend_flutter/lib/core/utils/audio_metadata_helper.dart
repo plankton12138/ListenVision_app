@@ -3,8 +3,31 @@ import 'dart:typed_data';
 
 import 'package:audio_metadata_reader/audio_metadata_reader.dart' hide readMetadata, updateMetadata;
 import 'package:audio_metadata_reader/audio_metadata_reader.dart' as meta;
+import 'package:flutter/foundation.dart' show compute, kIsWeb;
 import 'package:listenvision/core/utils/app_logger.dart';
+import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
+
+/// 后台 Isolate 读取元数据的顶层入口（原生平台走 Isolate.run，Web 平台回退主线程）
+AudioMetadataResult _readMetadataInBackground(
+  ({String filePath, bool fetchCover, String? fallbackPath}) args,
+) {
+  return AudioMetadataHelper().readMetadata(
+    filePath: args.filePath,
+    fetchCover: args.fetchCover,
+    fallbackPath: args.fallbackPath,
+  );
+}
+
+/// 后台 Isolate 写入元数据的顶层入口
+bool _writeMetadataInBackground(
+  ({String filePath, AudioMetadataWriteParams params}) args,
+) {
+  return AudioMetadataHelper().writeMetadata(
+    filePath: args.filePath,
+    params: args.params,
+  );
+}
 
 /// 音频元数据结果
 ///
@@ -93,9 +116,10 @@ class AudioMetadataHelper {
   ///
   /// [filePath] 音频文件路径
   /// [fetchCover] 是否提取封面图片（默认 true，设为 false 可提升性能）
+  /// [fallbackPath] 当无法从标签读取时用于推断标题/艺术家的原始文件名或路径
   ///
   /// 返回统一格式的元数据结果
-  /// 
+  ///
   /// 改进点：
   /// - 文件不存在或过小立即回退到路径提取
   /// - 解析失败（MetadataParserException）立即回退，不返回空对象
@@ -103,28 +127,30 @@ class AudioMetadataHelper {
   AudioMetadataResult readMetadata({
     required String filePath,
     bool fetchCover = true,
+    String? fallbackPath,
   }) {
+    final displayPath = fallbackPath ?? filePath;
     final file = File(filePath);
     if (!file.existsSync()) {
       AppLogger.error('AudioMetadataHelper', '文件不存在: $filePath');
-      return _extractFromPath(filePath);
+      return _extractFromPath(displayPath);
     }
 
     // 检查文件大小（小于1KB可能是损坏的）
     final fileSize = file.lengthSync();
     if (fileSize < 1024) {
       AppLogger.warn('AudioMetadataHelper', '文件过小(${_formatFileSize(fileSize)})，可能已损坏: $filePath');
-      return _extractFromPath(filePath);
+      return _extractFromPath(displayPath);
     }
 
     // 检测是否是 m4s 格式（B站分离音频流），直接回退
     if (isM4sFormat(filePath)) {
-      AppLogger.debug('AudioMetadataHelper', '检测到 m4s 格式，使用路径提取: $filePath');
-      return _extractFromPath(filePath);
+      AppLogger.debug('AudioMetadataHelper', '检测到 m4s 格式，使用路径提取: $displayPath');
+      return _extractFromPath(displayPath);
     }
 
     try {
-      AppLogger.debug('AudioMetadataHelper', '读取元数据: ${_getFileName(filePath)} (${_formatFileSize(fileSize)})');
+      AppLogger.debug('AudioMetadataHelper', '读取元数据: ${_getFileName(displayPath)} (${_formatFileSize(fileSize)})');
 
       // 使用 audio_metadata_reader 读取元数据（同步）
       final metadata = meta.readMetadata(
@@ -135,15 +161,15 @@ class AudioMetadataHelper {
       // 验证解析结果：如果标题和艺术家都为空，回退到路径提取
       if (metadata.title?.trim().isEmpty != false &&
           metadata.artist?.trim().isEmpty != false) {
-        AppLogger.debug('AudioMetadataHelper', '元数据字段为空，使用路径提取: ${_getFileName(filePath)}');
-        return _extractFromPath(filePath);
+        AppLogger.debug('AudioMetadataHelper', '元数据字段为空，使用路径提取: ${_getFileName(displayPath)}');
+        return _extractFromPath(displayPath);
       }
 
-      return _parseAudioMetadata(metadata, filePath);
+      return _parseAudioMetadata(metadata, displayPath);
     } on MetadataParserException catch (e) {
       // 解析异常 - 文件格式不兼容，立即回退到路径提取
-      AppLogger.warn('AudioMetadataHelper', '元数据解析失败，使用路径提取: ${_getFileName(filePath)} - ${e.message}');
-      return _extractFromPath(filePath);
+      AppLogger.warn('AudioMetadataHelper', '元数据解析失败，使用路径提取: ${_getFileName(displayPath)} - ${e.message}');
+      return _extractFromPath(displayPath);
     } catch (e) {
       // 其他异常也回退到路径提取
       final errorStr = e.toString();
@@ -152,23 +178,30 @@ class AudioMetadataHelper {
           : errorStr;
       AppLogger.warn(
         'AudioMetadataHelper',
-        '读取元数据失败，使用路径提取: ${_getFileName(filePath)} - $truncatedError',
+        '读取元数据失败，使用路径提取: ${_getFileName(displayPath)} - $truncatedError',
       );
-      return _extractFromPath(filePath);
+      return _extractFromPath(displayPath);
     }
   }
 
-  /// 异步读取元数据（兼容旧代码）
-  ///
-  /// audio_metadata_reader 是同步的，这里提供异步接口以保持兼容性
+  /// 异步读取元数据（原生平台在后台 Isolate 中执行，避免阻塞 UI）
   Future<AudioMetadataResult> readMetadataAsync({
     required String filePath,
     bool fetchCover = true,
+    String? fallbackPath,
   }) async {
-    // 在后台线程执行，避免阻塞 UI
-    return Future.microtask(() {
-      return readMetadata(filePath: filePath, fetchCover: fetchCover);
-    });
+    if (kIsWeb) {
+      return readMetadata(
+        filePath: filePath,
+        fetchCover: fetchCover,
+        fallbackPath: fallbackPath,
+      );
+    }
+    return compute(_readMetadataInBackground, (
+      filePath: filePath,
+      fetchCover: fetchCover,
+      fallbackPath: fallbackPath,
+    ));
   }
 
   /// 从字节数据读取元数据（用于 Android content:// URI 场景）
@@ -183,26 +216,42 @@ class AudioMetadataHelper {
     required String fileName,
     bool fetchCover = true,
   }) async {
-    AppLogger.debug('AudioMetadataHelper', '从 bytes 读取元数据：$fileName (${_formatFileSize(bytes.length)})');
+    final cleanOriginalName = _getFileName(fileName);
+    AppLogger.debug(
+      'AudioMetadataHelper',
+      '从 bytes 读取元数据：$cleanOriginalName (${_formatFileSize(bytes.length)})',
+    );
 
     // 检测是否是 m4s 格式（B 站分离音频流），直接回退到路径提取
-    if (isM4sFormat(fileName)) {
+    if (isM4sFormat(cleanOriginalName)) {
       AppLogger.debug('AudioMetadataHelper', '检测到 m4s 格式，使用路径提取');
-      return _extractFromPath(fileName);
+      return _extractFromPath(cleanOriginalName);
     }
 
     File? tempFile;
     try {
+      // 清理文件名防止路径穿越或非法字符
+      final safeBase = cleanOriginalName
+          .replaceAll(RegExp(r'[<>:"/\\|?*\x00-\x1F]'), '_')
+          .replaceAll('..', '_')
+          .trim();
+      final finalSafeName = safeBase.isEmpty ? 'audio.bin' : safeBase;
+
       // 创建临时文件
       final tempDir = await getTemporaryDirectory();
-      final tempFileName = 'temp_${DateTime.now().millisecondsSinceEpoch}_$fileName';
-      tempFile = File('${tempDir.path}/$tempFileName');
+      final tempFileName =
+          'temp_${DateTime.now().microsecondsSinceEpoch}_$finalSafeName';
+      tempFile = File(p.join(tempDir.path, tempFileName));
 
       // 写入 bytes
-      await tempFile.writeAsBytes(bytes);
+      await tempFile.writeAsBytes(bytes, flush: true);
 
-      // 使用现有方法读取
-      return readMetadata(filePath: tempFile.path, fetchCover: fetchCover);
+      // 使用原始文件名作为 fallbackPath，避免 temp_<ts>_ 前缀泄漏到回退标题
+      return await readMetadataAsync(
+        filePath: tempFile.path,
+        fetchCover: fetchCover,
+        fallbackPath: cleanOriginalName,
+      );
     } catch (e) {
       final errorStr = e.toString().length > 150
           ? '${e.toString().substring(0, 150)}...'
@@ -211,7 +260,7 @@ class AudioMetadataHelper {
         'AudioMetadataHelper',
         '从 bytes 读取失败，使用路径提取：$errorStr',
       );
-      return _extractFromPath(fileName);
+      return _extractFromPath(cleanOriginalName);
     } finally {
       // 清理临时文件
       try {
@@ -236,9 +285,9 @@ class AudioMetadataHelper {
     );
   }
 
-  /// 获取文件名（不含路径）
+  /// 获取文件名（不含路径，兼容 Windows 反斜杠和 Unix 斜杠）
   String _getFileName(String filePath) {
-    return filePath.split(RegExp(r'[\/]')).last;
+    return filePath.split(RegExp(r'[\\/]')).last;
   }
 
   /// 格式化文件大小
@@ -269,7 +318,7 @@ class AudioMetadataHelper {
 
     // 后备方案：从文件名提取
     if (title.isEmpty && artist.isEmpty) {
-      final fileName = filePath.split(RegExp(r'[\\/]')).last;
+      final fileName = _getFileName(filePath);
       final nameWithoutExt = fileName.replaceAll(RegExp(r'\.[^.]+$'), '');
 
       // 尝试解析 "艺术家 - 标题" 格式
@@ -288,7 +337,8 @@ class AudioMetadataHelper {
     // 确保有默认值
     if (artist.isEmpty) artist = '未知艺术家';
     if (title.isEmpty) {
-      title = filePath.split(RegExp(r'[\\/]')).last;
+      title = _getFileName(filePath).replaceAll(RegExp(r'\.[^.]+$'), '');
+      if (title.isEmpty) title = _getFileName(filePath);
     }
 
     AppLogger.debug(
@@ -407,15 +457,18 @@ class AudioMetadataHelper {
     }
   }
 
-  /// 异步写入元数据（兼容旧代码）
+  /// 异步写入元数据（原生平台在后台 Isolate 中执行，避免阻塞 UI）
   Future<bool> writeMetadataAsync({
     required String filePath,
     required AudioMetadataWriteParams params,
   }) async {
-    // audio_metadata_reader 是同步的，这里提供异步接口
-    return Future.microtask(() {
+    if (kIsWeb) {
       return writeMetadata(filePath: filePath, params: params);
-    });
+    }
+    return compute(_writeMetadataInBackground, (
+      filePath: filePath,
+      params: params,
+    ));
   }
 
   /// 检测图片 MIME 类型
@@ -466,29 +519,36 @@ class AudioMetadataHelper {
   /// m4s 格式不是标准的 m4a/mp4 容器，可能导致解析失败
   static bool isM4sFormat(String filePath) {
     try {
-      final file = File(filePath);
-      if (!file.existsSync()) return false;
-
-      // 方法1：检查文件扩展名
+      // 方法1：先检查文件扩展名（支持仅传文件名且未落盘的场景）
       final fileName = filePath.toLowerCase();
       if (fileName.endsWith('.m4s')) {
         return true;
       }
 
-      // 方法2：对于 .m4a 文件，读取文件头部检测
+      // 方法2：对于 .m4a / .mp4 文件，安全打开句柄读取文件头并确保关闭（修复 FD 泄漏）
       if (fileName.endsWith('.m4a') || fileName.endsWith('.mp4')) {
-        final header = file.openSync(mode: FileMode.read).readSync(16);
-        if (header.length >= 12) {
-          // 检查是否包含 'ftyp' 标记（标准容器）
-          final hasFtyp = header.length >= 8 &&
-              header[4] == 0x66 && // 'f'
-              header[5] == 0x74 && // 't'
-              header[6] == 0x79 && // 'y'
-              header[7] == 0x70;   // 'p'
-          if (!hasFtyp) {
-            AppLogger.debug('AudioMetadataHelper', '文件缺少 ftyp 容器标记，可能是 m4s 格式');
-            return true;
+        final file = File(filePath);
+        if (!file.existsSync()) return false;
+        final raf = file.openSync(mode: FileMode.read);
+        try {
+          final header = raf.readSync(16);
+          if (header.length >= 12) {
+            // 检查是否包含 'ftyp' 标记（标准容器）
+            final hasFtyp =
+                header[4] == 0x66 && // 'f'
+                header[5] == 0x74 && // 't'
+                header[6] == 0x79 && // 'y'
+                header[7] == 0x70; // 'p'
+            if (!hasFtyp) {
+              AppLogger.debug(
+                'AudioMetadataHelper',
+                '文件缺少 ftyp 容器标记，可能是 m4s 格式',
+              );
+              return true;
+            }
           }
+        } finally {
+          raf.closeSync();
         }
       }
 

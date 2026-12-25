@@ -32,7 +32,7 @@ final class NetworkStatusNotifierProvider
         argument: null,
         retry: null,
         name: r'networkStatusProvider',
-        isAutoDispose: true,
+        isAutoDispose: false,
         dependencies: null,
         $allTransitiveDependencies: null,
       );
@@ -46,7 +46,7 @@ final class NetworkStatusNotifierProvider
 }
 
 String _$networkStatusNotifierHash() =>
-    r'e1eaecc5ea319f2da8a4fb074772832bbcde2f35';
+    r'bf48b09c70368d9070c43eb384ae1fe982aeaaf6';
 
 /// 网络状态 Provider
 ///

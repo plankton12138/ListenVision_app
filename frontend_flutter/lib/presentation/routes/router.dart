@@ -62,14 +62,18 @@ final GoRouter routerConfig = GoRouter(
         const barHeight = 58.0;
         return Consumer(
           builder: (context, ref, _) {
-            final queueState = ref.watch(queueViewModelProvider);
-            final queueNotEmpty = queueState.queue?.tracks.isNotEmpty ?? false;
+            final queueNotEmpty = ref.watch(
+              queueViewModelProvider.select(
+                (s) => s.queue?.tracks.isNotEmpty ?? false,
+              ),
+            );
+            final bottomInset = MediaQuery.paddingOf(context).bottom;
             return Stack(
               children: [
-                // 有播放内容时预留底部空间，避免被浮动条遮挡
+                // 有播放内容时预留底部空间（含系统底部安全区），避免被浮动条遮挡
                 Padding(
                   padding: EdgeInsets.only(
-                    bottom: queueNotEmpty ? barHeight : 0,
+                    bottom: queueNotEmpty ? barHeight + bottomInset : 0,
                   ),
                   child: child,
                 ),

@@ -3,7 +3,6 @@ import 'package:listenvision/core/utils/image_helper.dart';
 import 'package:listenvision/core/constants/app_constants.dart';
 import 'package:listenvision/core/storage/shared_storage_service.dart';
 import 'package:listenvision/core/utils/app_logger.dart';
-import 'package:listenvision/models/audio.dart';
 import 'package:listenvision/models/local_playable.dart';
 import 'package:listenvision/presentation/providers.dart';
 import 'package:listenvision/presentation/widgets/audio/audio_action_menu.dart';
@@ -148,10 +147,11 @@ class _PlaylistDetailPageState extends ConsumerState<PlaylistDetailPage> {
     BatchOperationState batchState,
     PlaylistDetailViewModel viewModel,
   ) {
+    final onSurface = Theme.of(context).colorScheme.onSurface;
     return AppBar(
       leading: TextButton(
         onPressed: () => viewModel.exitBatchMode(),
-        child: const Text('取消', style: TextStyle(color: Colors.white)),
+        child: Text('取消', style: TextStyle(color: onSurface)),
       ),
       title: const Text('批量操作'),
       centerTitle: true,
@@ -161,7 +161,7 @@ class _PlaylistDetailPageState extends ConsumerState<PlaylistDetailPage> {
             padding: const EdgeInsets.only(right: 16),
             child: Text(
               '已选 ${batchState.selectedCount} 项',
-              style: const TextStyle(color: Colors.white),
+              style: TextStyle(color: onSurface),
             ),
           ),
         ),
@@ -315,7 +315,7 @@ class _PlaylistDetailPageState extends ConsumerState<PlaylistDetailPage> {
                 ),
                 const SizedBox(height: 8),
                 Text(
-                  '$itemCount 首歌曲',
+                  itemCount,
                   style: TextStyle(color: Colors.grey[600], fontSize: 14),
                 ),
                 if (description != null && description.isNotEmpty) ...[
@@ -696,21 +696,6 @@ class _PlaylistDetailPageState extends ConsumerState<PlaylistDetailPage> {
     if (bvid == null) return;
 
     try {
-      // 确保 Track 记录存在
-      final trackDao = ref.read(trackDaoProvider);
-      var track = await trackDao.getBySourceId(bvid);
-      track ??= await trackDao.saveFromAudio(
-        Audio(
-          id: bvid,
-          title: (item.title as String?)?.isNotEmpty == true
-              ? item.title as String
-              : '未知标题',
-          artist: item.artist as String?,
-          duration: item.duration as int?,
-          coverUrl: item.coverUrl as String?,
-        ),
-      );
-
       final added = await ref
           .read(favoriteTracksProvider.notifier)
           .toggle(
@@ -766,7 +751,7 @@ class _PlaylistDetailPageState extends ConsumerState<PlaylistDetailPage> {
                           widget.playlistId,
                         ).notifier,
                       )
-                      .undoRemove();
+                      .undoRemove(bvid);
                 },
               ),
             ),
@@ -957,7 +942,7 @@ class _PlaylistDetailPageState extends ConsumerState<PlaylistDetailPage> {
     }
   }
 
-  void _showEditDialog(WidgetRef ref) {
+  Future<void> _showEditDialog(WidgetRef ref) async {
     final playlist = ref
         .read(playlistDetailViewModelProvider(widget.playlistId))
         .valueOrNull
@@ -969,70 +954,76 @@ class _PlaylistDetailPageState extends ConsumerState<PlaylistDetailPage> {
       text: playlist.description ?? '',
     );
 
-    showDialog(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: const Text('编辑歌单'),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            TextField(
-              controller: nameController,
-              decoration: const InputDecoration(labelText: '歌单名称'),
+    try {
+      await showDialog<void>(
+        context: context,
+        builder: (dialogContext) => AlertDialog(
+          title: const Text('编辑歌单'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              TextField(
+                controller: nameController,
+                decoration: const InputDecoration(labelText: '歌单名称'),
+              ),
+              const SizedBox(height: 16),
+              TextField(
+                controller: descController,
+                decoration: const InputDecoration(labelText: '描述（可选）'),
+                maxLines: 3,
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext),
+              child: const Text('取消'),
             ),
-            const SizedBox(height: 16),
-            TextField(
-              controller: descController,
-              decoration: const InputDecoration(labelText: '描述（可选）'),
-              maxLines: 3,
+            TextButton(
+              onPressed: () async {
+                final success = await ref
+                    .read(
+                      playlistDetailViewModelProvider(
+                        widget.playlistId,
+                      ).notifier,
+                    )
+                    .updatePlaylist(
+                      name: nameController.text,
+                      description: descController.text.isEmpty
+                          ? null
+                          : descController.text,
+                    );
+                if (dialogContext.mounted) {
+                  Navigator.pop(dialogContext);
+                }
+                if (mounted) {
+                  if (success) {
+                    SnackbarHelper.showSuccess(context, '保存成功');
+                  } else {
+                    SnackbarHelper.showError(context, '保存失败');
+                  }
+                }
+              },
+              child: const Text('保存'),
             ),
           ],
         ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context),
-            child: const Text('取消'),
-          ),
-          TextButton(
-            onPressed: () async {
-              final success = await ref
-                  .read(
-                    playlistDetailViewModelProvider(widget.playlistId).notifier,
-                  )
-                  .updatePlaylist(
-                    name: nameController.text,
-                    description: descController.text.isEmpty
-                        ? null
-                        : descController.text,
-                  );
-              if (mounted) {
-                // ignore: use_build_context_synchronously
-                Navigator.pop(context);
-                if (success) {
-                  // ignore: use_build_context_synchronously
-                  SnackbarHelper.showSuccess(context, '保存成功');
-                } else {
-                  // ignore: use_build_context_synchronously
-                  SnackbarHelper.showError(context, '保存失败');
-                }
-              }
-            },
-            child: const Text('保存'),
-          ),
-        ],
-      ),
-    );
+      );
+    } finally {
+      nameController.dispose();
+      descController.dispose();
+    }
   }
 
   void _showDeleteConfirmDialog(WidgetRef ref) {
     showDialog(
       context: context,
-      builder: (context) => AlertDialog(
+      builder: (dialogContext) => AlertDialog(
         title: const Text('删除歌单'),
         content: const Text('确定要删除这个歌单吗？此操作无法撤销。'),
         actions: [
           TextButton(
-            onPressed: () => Navigator.pop(context),
+            onPressed: () => Navigator.pop(dialogContext),
             child: const Text('取消'),
           ),
           TextButton(
@@ -1042,14 +1033,13 @@ class _PlaylistDetailPageState extends ConsumerState<PlaylistDetailPage> {
                     playlistDetailViewModelProvider(widget.playlistId).notifier,
                   )
                   .deletePlaylist();
+              if (dialogContext.mounted) {
+                Navigator.pop(dialogContext); // 关闭对话框
+              }
               if (mounted) {
                 if (success) {
-                  // ignore: use_build_context_synchronously
-                  Navigator.pop(context); // 关闭对话框
-                  // ignore: use_build_context_synchronously
                   context.pop(); // 返回上一页
                 } else {
-                  // ignore: use_build_context_synchronously
                   SnackbarHelper.showError(context, '删除失败');
                 }
               }
@@ -1126,14 +1116,14 @@ class _PlaylistDetailPageState extends ConsumerState<PlaylistDetailPage> {
   }
 
   /// 显示批量移除确认对话框
-  void _showBatchRemoveConfirmDialog(
+  Future<void> _showBatchRemoveConfirmDialog(
     BatchOperationState batchState,
     PlaylistDetailViewModel viewModel,
-  ) {
+  ) async {
     final selectedCount = batchState.selectedCount;
     final selectedBvids = batchState.selectedBvids.toList();
 
-    showDialog<bool>(
+    final confirmed = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
         title: const Text('批量移除'),
@@ -1150,37 +1140,50 @@ class _PlaylistDetailPageState extends ConsumerState<PlaylistDetailPage> {
           ),
         ],
       ),
-    ).then((confirmed) async {
-      if (confirmed == true && mounted) {
-        // 显示进度对话框
-        showDialog(
-          context: context,
-          barrierDismissible: false,
-          builder: (_) => const Center(child: CircularProgressIndicator()),
-        );
+    );
 
-        final result = await viewModel.batchRemoveItems(selectedBvids);
+    if (confirmed != true || !mounted) return;
 
-        if (mounted) {
-          Navigator.pop(context); // 关闭进度对话框
+    final navigator = Navigator.of(context);
+    showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => const Center(child: CircularProgressIndicator()),
+    );
 
-          // 显示结果提示
-          if (result.isAllSuccess) {
-            SnackbarHelper.showSuccess(context, '成功移除 ${result.success} 首歌曲');
-            viewModel.exitBatchMode();
-          } else if (result.isPartialSuccess) {
-            SnackbarHelper.showWarning(
-              context,
-              '移除完成：成功 ${result.success} 首，失败 ${result.failed} 首',
-            );
-          } else {
-            SnackbarHelper.showError(
-              context,
-              '移除失败：${result.failedItems.length} 首歌曲未能移除',
-            );
-          }
-        }
+    BatchOperationResult? result;
+    Object? removeError;
+    try {
+      result = await viewModel.batchRemoveItems(selectedBvids);
+    } catch (e) {
+      removeError = e;
+    } finally {
+      if (mounted && navigator.canPop()) {
+        navigator.pop(); // 确保无论成功还是异常都关闭进度对话框
       }
-    });
+    }
+
+    if (!mounted) return;
+    if (removeError != null) {
+      SnackbarHelper.showError(context, '移除失败: $removeError');
+      return;
+    }
+    if (result == null) return;
+
+    // 显示结果提示
+    if (result.isAllSuccess) {
+      SnackbarHelper.showSuccess(context, '成功移除 ${result.success} 首歌曲');
+      viewModel.exitBatchMode();
+    } else if (result.isPartialSuccess) {
+      SnackbarHelper.showWarning(
+        context,
+        '移除完成：成功 ${result.success} 首，失败 ${result.failed} 首',
+      );
+    } else {
+      SnackbarHelper.showError(
+        context,
+        '移除失败：${result.failedItems.length} 首歌曲未能移除',
+      );
+    }
   }
 }

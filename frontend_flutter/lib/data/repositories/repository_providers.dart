@@ -1,24 +1,33 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../core/network/dio_client.dart';
+import '../../core/storage/shared_storage_service.dart';
+import '../../core/utils/file_picker_helper.dart';
 import '../../models/cached_track.dart';
 import '../../models/download_task.dart';
-import '../../core/utils/file_picker_helper.dart';
 import '../../services/bilibili_api_service.dart';
 import '../database/app_database.dart';
 import '../database/download_task_dao.dart';
+import '../database/local_music_database.dart';
 import '../database/play_history_dao.dart';
+import '../database/playlist_dao.dart';
 import '../database/track_dao.dart';
 import 'download_repository.dart';
 import 'history_repository.dart';
+import 'local_music_repository.dart';
+import 'playlist_repository.dart';
 import 'track_repository.dart';
 
-// ==================== 数据库 Providers ====================
+// ==================== 数据库与存储 Providers ====================
 
 /// AppDatabase Provider（单例）
-///
-/// 使用 keepAlive: true 确保数据库实例在整个应用生命周期内保持
 final appDatabaseProvider = Provider<AppDatabase>((ref) {
   return AppDatabase.instance;
+});
+
+/// LocalMusicDatabase Provider（单例）
+final localMusicDatabaseProvider = Provider<LocalMusicDatabase>((ref) {
+  return LocalMusicDatabase.instance;
 });
 
 /// TrackDao Provider
@@ -39,6 +48,17 @@ final playHistoryDaoProvider = Provider<PlayHistoryDao>((ref) {
   return PlayHistoryDao(db);
 });
 
+/// PlaylistDao Provider
+final playlistDaoProvider = Provider<PlaylistDao>((ref) {
+  final db = ref.watch(appDatabaseProvider);
+  return PlaylistDao(db);
+});
+
+/// SharedStorageService Provider（全局唯一规范定义）
+final sharedStorageServiceProvider = Provider<SharedStorageService>((ref) {
+  return SharedStorageService.instance;
+});
+
 // ==================== Repository Providers ====================
 
 /// TrackRepository Provider
@@ -47,15 +67,14 @@ final playHistoryDaoProvider = Provider<PlayHistoryDao>((ref) {
 /// 所有音频数据的读取都应通过此 Provider。
 final trackRepositoryProvider = Provider<TrackRepository>((ref) {
   final repository = TrackRepository(
+    db: ref.watch(appDatabaseProvider),
     bilibiliApi: ref.watch(bilibiliApiServiceProvider),
     trackDao: ref.watch(trackDaoProvider),
     downloadTaskDao: ref.watch(downloadTaskDaoProvider),
   );
 
   // 当 Provider 被销毁时释放资源
-  ref.onDispose(() {
-    repository.dispose();
-  });
+  ref.onDispose(repository.dispose);
 
   return repository;
 });
@@ -72,9 +91,7 @@ final downloadRepositoryProvider = Provider<DownloadRepository>((ref) {
   );
 
   // 当 Provider 被销毁时释放资源
-  ref.onDispose(() {
-    repository.dispose();
-  });
+  ref.onDispose(repository.dispose);
 
   return repository;
 });
@@ -82,10 +99,27 @@ final downloadRepositoryProvider = Provider<DownloadRepository>((ref) {
 /// PlayHistoryRepository Provider
 final playHistoryRepositoryProvider = Provider<PlayHistoryRepository>((ref) {
   final repository = PlayHistoryRepository(
+    db: ref.watch(appDatabaseProvider),
     dao: ref.watch(playHistoryDaoProvider),
   );
-  ref.onDispose(() => repository.dispose());
+  ref.onDispose(repository.dispose);
   return repository;
+});
+
+/// PlaylistRepository Provider
+final playlistRepositoryProvider = Provider<PlaylistRepository>((ref) {
+  return PlaylistRepository(
+    db: ref.watch(appDatabaseProvider),
+    playlistDao: ref.watch(playlistDaoProvider),
+    dio: ref.watch(apiDioProvider),
+  );
+});
+
+/// LocalMusicRepository Provider
+final localMusicRepositoryProvider = Provider<LocalMusicRepository>((ref) {
+  return LocalMusicRepository(
+    database: ref.watch(localMusicDatabaseProvider),
+  );
 });
 
 // ==================== Stream Providers ====================
@@ -117,8 +151,8 @@ final downloadedTracksProvider = FutureProvider.autoDispose((ref) async {
   return await repository.getDownloadedTracks();
 });
 
-/// 获取所有收藏的 Tracks
-final favoriteTracksProvider = FutureProvider.autoDispose((ref) async {
+/// 获取所有收藏的 CachedTrack 实体列表（与 FavoriteTracksNotifier 的 favoriteTracksProvider 区分）
+final favoriteCachedTracksProvider = FutureProvider.autoDispose((ref) async {
   final repository = ref.watch(trackRepositoryProvider);
   return await repository.getFavoriteTracks();
 });
@@ -154,16 +188,6 @@ final downloadTaskByTrackIdProvider = FutureProvider.autoDispose
       final repository = ref.watch(downloadRepositoryProvider);
       return await repository.getTaskByTrackId(trackId);
     });
-
-// ==================== State Providers（UI 状态） ====================
-
-/// 当前正在下载的任务列表（内存状态，用于快速 UI 更新）
-///
-/// 注意：此 Provider 只应在需要实时 UI 更新时使用。
-/// 持久状态仍存储在数据库中。
-/// 已迁移到 downloading_state_provider.dart（Riverpod 3.0 模式）
-/// 使用: ref.watch(downloadingStateProvider)
-/// 方法: ref.read(downloadingStateProvider.notifier).add(id)
 
 // ==================== Utility Providers ====================
 

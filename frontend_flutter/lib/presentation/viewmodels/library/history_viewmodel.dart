@@ -1,9 +1,12 @@
+import 'dart:async';
+
 import 'package:freezed_annotation/freezed_annotation.dart';
 import 'package:riverpod_annotation/riverpod_annotation.dart';
 
 import '../../../core/state/state_utils.dart';
 import '../../../core/utils/app_logger.dart';
 import '../../../data/repositories/history_repository.dart';
+import '../../../data/repositories/repository_providers.dart';
 import '../../../models/play_history.dart';
 import '../../../models/audio.dart';
 
@@ -50,28 +53,63 @@ abstract class PlayHistoryStats with _$PlayHistoryStats {
 /// 负责播放历史记录的状态管理，直接从 SQLite 加载并监听 Stream 增量更新。
 @Riverpod(keepAlive: true)
 class HistoryViewModel extends _$HistoryViewModel {
-  PlayHistoryRepository? _repository;
+  static const int _defaultPageSize = 50;
 
-  // Undo 删除相关字段
-  bool _undone = false;
-  List<PlayHistory>? _removedItems;
+  PlayHistoryRepository? _repository;
+  StreamSubscription<List<PlayHistory>>? _historySubscription;
+
+  // Undo 删除相关字段（每条记录独立定时器，避免并发撤销竞争）
+  final Map<String, ({Timer timer, List<PlayHistory> items})> _pendingDeletes =
+      {};
+  final List<String> _pendingDeleteOrder = [];
 
   // 分页相关
   int _currentPage = 1;
+  bool _hasMore = true;
+  bool _isLoadingMore = false;
+
+  /// 是否还有更多历史可分页加载
+  bool get hasMore => _hasMore;
 
   @override
   Future<HistoryState> build() async {
-    _repository = ref.watch(historyRepositoryProvider);
+    _repository = ref.watch(playHistoryRepositoryProvider);
+
+    ref.onDispose(() {
+      _historySubscription?.cancel();
+      _historySubscription = null;
+      _cancelAllPendingDeletes();
+    });
 
     try {
       // 从 SQLite 加载首屏数据
-      final history = await _repository!.getPlayHistory(pageSize: 50);
+      _currentPage = 1;
+      final history = await _repository!.getPlayHistory(
+        page: 1,
+        pageSize: _defaultPageSize,
+      );
+      _hasMore = history.length >= _defaultPageSize;
 
-      // 订阅 Stream 做增量更新
-      _repository!.watchHistory().listen((updated) {
-        if (ref.mounted) {
-          state = AsyncData(HistoryState.loaded(history: updated));
-        }
+      if (!ref.mounted) {
+        return HistoryState.loaded(history: history);
+      }
+
+      // 订阅 Stream 做增量更新（保存订阅以便 dispose 取消）
+      await _historySubscription?.cancel();
+      _historySubscription = _repository!.watchHistory().listen((updated) {
+        if (!ref.mounted) return;
+        final visible = _pendingDeletes.isEmpty
+            ? updated
+            : updated
+                  .where((item) => !_pendingDeletes.containsKey(item.id))
+                  .toList();
+        final currentStats = state.valueOrNull?.maybeWhen(
+          loaded: (_, stats) => stats,
+          orElse: () => null,
+        );
+        state = AsyncData(
+          HistoryState.loaded(history: visible, stats: currentStats),
+        );
       });
 
       return HistoryState.loaded(history: history);
@@ -82,14 +120,16 @@ class HistoryViewModel extends _$HistoryViewModel {
   }
 
   /// 从 SQLite 加载播放历史
-  Future<void> loadHistory({int limit = 50}) async {
+  Future<void> loadHistory({int limit = _defaultPageSize}) async {
     try {
       AppLogger.info('HistoryViewModel', '加载播放历史：limit=$limit');
 
+      _currentPage = 1;
       final history = await _repository!.getPlayHistory(
         page: 1,
         pageSize: limit,
       );
+      _hasMore = history.length >= limit;
 
       final currentStats = state.valueOrNull?.maybeWhen(
         loaded: (_, stats) => stats,
@@ -97,16 +137,23 @@ class HistoryViewModel extends _$HistoryViewModel {
       );
 
       if (!ref.mounted) return;
+      final visible = _pendingDeletes.isEmpty
+          ? history
+          : history
+                .where((item) => !_pendingDeletes.containsKey(item.id))
+                .toList();
       state = AsyncData(HistoryState.loaded(
-        history: history,
+        history: visible,
         stats: currentStats,
       ));
 
-      AppLogger.info('HistoryViewModel', '加载播放历史成功：${history.length}条');
+      AppLogger.info('HistoryViewModel', '加载播放历史成功：${visible.length}条');
     } catch (e) {
       AppLogger.error('HistoryViewModel', '加载播放历史失败：$e');
       if (!ref.mounted) return;
-      state = AsyncData(await _loadHistoryFromFallback());
+      final fallback = await _loadHistoryFromFallback();
+      if (!ref.mounted) return;
+      state = AsyncData(fallback);
     }
   }
 
@@ -115,10 +162,12 @@ class HistoryViewModel extends _$HistoryViewModel {
     try {
       AppLogger.info('HistoryViewModel', '加载所有播放历史');
 
+      _currentPage = 1;
       final history = await _repository!.getPlayHistory(
         page: 1,
         pageSize: 1000,
       );
+      _hasMore = false;
 
       final currentStats = state.valueOrNull?.maybeWhen(
         loaded: (_, stats) => stats,
@@ -183,8 +232,8 @@ class HistoryViewModel extends _$HistoryViewModel {
       );
 
       final newItem = PlayHistory(
-        id: '', // 新建时 ID 由后端生成
-        userId: '', // 用户 ID 从 token 获取
+        id: '', // 新建时 ID 由数据库生成
+        userId: '',
         audio: audio,
         playedAt: DateTime.now(),
         progress: progress,
@@ -220,6 +269,7 @@ class HistoryViewModel extends _$HistoryViewModel {
       // 同步写入 SQLite
       await _repository!.recordPlay(
         bvid: identifier,
+        cid: cid,
         title: title,
         artist: artist,
         duration: duration,
@@ -235,7 +285,7 @@ class HistoryViewModel extends _$HistoryViewModel {
     }
   }
 
-  /// 删除指定记录
+  /// 删除指定记录（同步持久化到数据库）
   Future<bool> removeHistoryItem(String bvid) async {
     try {
       AppLogger.info('HistoryViewModel', '删除播放记录：$bvid');
@@ -245,15 +295,37 @@ class HistoryViewModel extends _$HistoryViewModel {
         orElse: () => <PlayHistory>[],
       ) ?? <PlayHistory>[];
 
+      final idsToDelete = <int>[];
+      for (final item in currentHistory) {
+        if (item.audio.id == bvid) {
+          final parsed = int.tryParse(item.id);
+          if (parsed != null) {
+            idsToDelete.add(parsed);
+          }
+          final pending = _pendingDeletes.remove(item.id);
+          pending?.timer.cancel();
+          _pendingDeleteOrder.remove(item.id);
+        }
+      }
+
+      if (idsToDelete.isNotEmpty) {
+        await _repository!.deleteByIds(idsToDelete);
+      }
+
+      if (!ref.mounted) return false;
+
+      final latestHistory = state.valueOrNull?.maybeWhen(
+        loaded: (history, _) => history,
+        orElse: () => currentHistory,
+      ) ?? currentHistory;
       final updatedHistory =
-          currentHistory.where((item) => item.audio.id != bvid).toList();
+          latestHistory.where((item) => item.audio.id != bvid).toList();
 
       final currentStats = state.valueOrNull?.maybeWhen(
         loaded: (_, stats) => stats,
         orElse: () => null,
       );
 
-      if (!ref.mounted) return false;
       state = AsyncData(HistoryState.loaded(
         history: updatedHistory,
         stats: currentStats,
@@ -266,14 +338,19 @@ class HistoryViewModel extends _$HistoryViewModel {
     }
   }
 
-  /// 按 ID 删除记录（延迟 3 秒持久化，支持撤销）
+  /// 按 ID 删除记录（延迟 3 秒持久化，支持并发删除与逐条撤销）
   Future<void> removeHistoryById(String id) async {
     final current = state.valueOrNull?.maybeWhen(
-      loaded: (h, _) => h, orElse: () => <PlayHistory>[],
+      loaded: (h, _) => h,
+      orElse: () => <PlayHistory>[],
     ) ?? <PlayHistory>[];
 
     final removed = current.where((item) => item.id == id).toList();
     if (removed.isEmpty) return;
+
+    // 取消同 ID 旧的延迟任务（如有）
+    _pendingDeletes.remove(id)?.timer.cancel();
+    _pendingDeleteOrder.remove(id);
 
     // 乐观更新：立即从本地列表移除
     final updated = current.where((item) => item.id != id).toList();
@@ -284,50 +361,65 @@ class HistoryViewModel extends _$HistoryViewModel {
     if (!ref.mounted) return;
     state = AsyncData(HistoryState.loaded(history: updated, stats: currentStats));
 
-    _undone = false;
-    _removedItems = removed;
-
     AppLogger.info('HistoryViewModel', '标记删除播放记录（3s后持久化）：$id');
 
-    // 延迟 3 秒持久化
-    await Future.delayed(const Duration(seconds: 3));
-    if (!_undone) {
+    final repo = _repository;
+    final timer = Timer(const Duration(seconds: 3), () async {
+      _pendingDeletes.remove(id);
+      _pendingDeleteOrder.remove(id);
       final idInt = int.tryParse(id);
-      if (idInt != null) {
-        await _repository!.deleteById(idInt);
-        AppLogger.info('HistoryViewModel', '已持久化删除播放记录：$id');
+      if (idInt != null && repo != null) {
+        try {
+          await repo.deleteById(idInt);
+          AppLogger.info('HistoryViewModel', '已持久化删除播放记录：$id');
+        } catch (e) {
+          AppLogger.error('HistoryViewModel', '持久化删除播放记录失败：$id, $e');
+        }
       }
-    }
-    _removedItems = null;
+    });
+
+    _pendingDeletes[id] = (timer: timer, items: removed);
+    _pendingDeleteOrder.add(id);
   }
 
-  /// 撤销最近一次删除
-  void undoRemove() {
-    if (_removedItems == null) return;
-    _undone = true;
+  /// 撤销删除操作（默认撤销最近一次，也可指定具体记录 ID）
+  void undoRemove([String? id]) {
+    final targetId =
+        id ?? (_pendingDeleteOrder.isNotEmpty ? _pendingDeleteOrder.last : null);
+    if (targetId == null) return;
+
+    final pending = _pendingDeletes.remove(targetId);
+    _pendingDeleteOrder.remove(targetId);
+    if (pending == null) return;
+
+    pending.timer.cancel();
+
+    if (!ref.mounted) return;
     final current = state.valueOrNull?.maybeWhen(
-      loaded: (h, _) => h, orElse: () => <PlayHistory>[],
+      loaded: (h, _) => h,
+      orElse: () => <PlayHistory>[],
     ) ?? <PlayHistory>[];
-    final restored = [..._removedItems!, ...current]
+    final restored = [...pending.items, ...current]
       ..sort((a, b) => b.playedAt.compareTo(a.playedAt));
     final currentStats = state.valueOrNull?.maybeWhen(
       loaded: (_, stats) => stats,
       orElse: () => null,
     );
-    if (!ref.mounted) return;
     state = AsyncData(HistoryState.loaded(history: restored, stats: currentStats));
-    _removedItems = null;
-    AppLogger.info('HistoryViewModel', '已撤销删除操作');
+    AppLogger.info('HistoryViewModel', '已撤销删除操作：$targetId');
   }
 
   /// 清空历史
   Future<bool> clearHistory() async {
     try {
       AppLogger.info('HistoryViewModel', '清空播放历史');
+      _cancelAllPendingDeletes();
 
       await _repository!.clearAll();
 
       if (!ref.mounted) return false;
+      _currentPage = 1;
+      _hasMore = false;
       state = AsyncData(const HistoryState.loaded(
         history: [],
         stats: null,
@@ -373,6 +465,9 @@ class HistoryViewModel extends _$HistoryViewModel {
 
   /// 清空数据（登出时调用）
   Future<void> clear() async {
+    _cancelAllPendingDeletes();
+    _currentPage = 1;
+    _hasMore = true;
     if (!ref.mounted) return;
     state = AsyncData(const HistoryState.initial());
     AppLogger.info('HistoryViewModel', '已清空数据');
@@ -380,55 +475,72 @@ class HistoryViewModel extends _$HistoryViewModel {
 
   /// 加载更多历史（分页）
   Future<void> loadMoreHistory() async {
-    _currentPage++;
+    if (!_hasMore || _isLoadingMore) return;
+    _isLoadingMore = true;
+    final nextPage = _currentPage + 1;
     try {
       final more = await _repository!.getPlayHistory(
-        page: _currentPage,
-        pageSize: 50,
+        page: nextPage,
+        pageSize: _defaultPageSize,
       );
+      if (!ref.mounted) return;
       if (more.isEmpty) {
-        _currentPage--;
+        _hasMore = false;
         return;
       }
 
+      _currentPage = nextPage;
+      if (more.length < _defaultPageSize) {
+        _hasMore = false;
+      }
+
       final current = state.valueOrNull?.maybeWhen(
-        loaded: (h, _) => h, orElse: () => <PlayHistory>[],
+        loaded: (h, _) => h,
+        orElse: () => <PlayHistory>[],
       ) ?? <PlayHistory>[];
       final currentStats = state.valueOrNull?.maybeWhen(
         loaded: (_, stats) => stats,
         orElse: () => null,
       );
 
-      if (!ref.mounted) return;
+      final visibleMore = _pendingDeletes.isEmpty
+          ? more
+          : more
+                .where((item) => !_pendingDeletes.containsKey(item.id))
+                .toList();
+
       state = AsyncData(HistoryState.loaded(
-        history: [...current, ...more],
+        history: [...current, ...visibleMore],
         stats: currentStats,
       ));
 
-      AppLogger.info('HistoryViewModel', '加载更多历史: page=$_currentPage, +${more.length}条');
+      AppLogger.info('HistoryViewModel', '加载更多历史: page=$_currentPage, +${visibleMore.length}条');
     } catch (e) {
-      _currentPage--;
       AppLogger.error('HistoryViewModel', '加载更多历史失败: $e');
+    } finally {
+      _isLoadingMore = false;
     }
   }
 
   // ==================== 私有方法 ====================
 
+  void _cancelAllPendingDeletes() {
+    for (final pending in _pendingDeletes.values) {
+      pending.timer.cancel();
+    }
+    _pendingDeletes.clear();
+    _pendingDeleteOrder.clear();
+  }
+
   Future<HistoryState> _loadHistoryFromFallback() async {
     try {
-      final history = await _repository!.getPlayHistory(pageSize: 50);
+      final history = await _repository!.getPlayHistory(pageSize: _defaultPageSize);
       return HistoryState.loaded(history: history);
     } catch (e) {
       AppLogger.error('HistoryViewModel', '回退加载失败：$e');
       return const HistoryState.initial();
     }
   }
-}
-
-/// Provider 定义
-@riverpod
-PlayHistoryRepository historyRepository(Ref ref) {
-  return PlayHistoryRepository();
 }
 
 /// 历史状态 Provider - 用于 UI 层监听状态

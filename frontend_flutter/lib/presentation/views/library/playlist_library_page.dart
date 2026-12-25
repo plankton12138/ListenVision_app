@@ -59,49 +59,60 @@ class PlaylistLibraryPage extends ConsumerWidget {
   }
 
   /// 显示创建歌单对话框
-  void _showCreatePlaylistDialog(BuildContext context, WidgetRef ref) {
+  Future<void> _showCreatePlaylistDialog(
+    BuildContext context,
+    WidgetRef ref,
+  ) async {
     final controller = TextEditingController();
-    showDialog(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: const Text('创建新歌单'),
-        content: TextField(
-          controller: controller,
-          decoration: const InputDecoration(
-            hintText: '请输入歌单名称',
-            border: OutlineInputBorder(),
+    final messenger = ScaffoldMessenger.maybeOf(context);
+    try {
+      final createdName = await showDialog<String>(
+        context: context,
+        builder: (dialogContext) => AlertDialog(
+          title: const Text('创建新歌单'),
+          content: TextField(
+            controller: controller,
+            decoration: const InputDecoration(
+              hintText: '请输入歌单名称',
+              border: OutlineInputBorder(),
+            ),
+            autofocus: true,
           ),
-          autofocus: true,
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext),
+              child: const Text('取消'),
+            ),
+            ElevatedButton(
+              onPressed: () {
+                final name = controller.text.trim();
+                if (name.isEmpty) {
+                  messenger?.showSnackBar(
+                    const SnackBar(content: Text('歌单名称不能为空')),
+                  );
+                  return;
+                }
+                Navigator.pop(dialogContext, name);
+              },
+              child: const Text('创建'),
+            ),
+          ],
         ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context),
-            child: const Text('取消'),
-          ),
-          ElevatedButton(
-            onPressed: () async {
-              final name = controller.text.trim();
-              if (name.isEmpty) {
-                ScaffoldMessenger.of(context).showSnackBar(
-                  const SnackBar(content: Text('歌单名称不能为空')),
-                );
-                return;
-              }
-              Navigator.pop(context);
-              await ref.read(playlistListProvider.notifier).createPlaylist(
-                name: name,
-              );
-              if (context.mounted) {
-                ScaffoldMessenger.of(context).showSnackBar(
-                  SnackBar(content: Text('歌单 "$name" 创建成功')),
-                );
-              }
-            },
-            child: const Text('创建'),
-          ),
-        ],
-      ),
-    );
+      );
+
+      if (createdName != null && createdName.isNotEmpty) {
+        final created = await ref
+            .read(playlistListProvider.notifier)
+            .createPlaylist(name: createdName);
+        if (created != null) {
+          messenger?.showSnackBar(
+            SnackBar(content: Text('歌单 "$createdName" 创建成功')),
+          );
+        }
+      }
+    } finally {
+      controller.dispose();
+    }
   }
 
   Widget _buildContent(BuildContext context, WidgetRef ref, List<Playlist> playlists) {

@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:math';
 
 import 'package:freezed_annotation/freezed_annotation.dart';
 import 'package:riverpod_annotation/riverpod_annotation.dart';
@@ -7,13 +8,14 @@ import 'package:riverpod_annotation/riverpod_annotation.dart';
 import '../../../core/constants/storage_constants.dart';
 import '../../../core/storage/shared_storage_service.dart';
 import '../../../core/utils/app_logger.dart';
+import '../../../data/repositories/repository_providers.dart'
+    show sharedStorageServiceProvider;
 import '../../../models/local_audio.dart';
 import '../../../models/playable_audio.dart';
 import '../../../models/local_playable.dart';
 import '../../../models/play_queue.dart';
 import '../../../models/play_mode.dart';
 import '../../../models/queue_source.dart';
-import '../library/playlist_viewmodel.dart' show sharedStorageServiceProvider;
 import 'playback_viewmodel.dart';
 
 part 'queue_viewmodel.freezed.dart';
@@ -39,20 +41,16 @@ abstract class QueueState with _$QueueState {
 /// 职责：
 /// 1. 播放队列管理（添加、删除、清空）
 /// 2. 当前播放索引管理
-/// 3. 播放模式管理
+/// 3. 播放模式管理（含随机播放顺序）
 /// 4. 持久化播放队列
 ///
 /// 注意：播放控制逻辑已移至 PlaybackViewModel
 @Riverpod(keepAlive: true)
 class QueueViewModel extends _$QueueViewModel {
   SharedStorageService? _storage;
-  bool _isRestoringFromStorage = false;
   bool _didFinishInitialRestore = false;
   bool _skipInitialRestore = false;
-
-  /// 恢复版本号，用于取消过期的自动恢复回调
-  /// 当用户主动操作时递增，使旧的回调失效
-  int _restoreVersion = 0;
+  final Random _random = Random();
 
   /// 队列恢复完成回调列表
   final List<void Function()> _onQueueRestoredCallbacks = [];
@@ -83,10 +81,105 @@ class QueueViewModel extends _$QueueViewModel {
   /// 否则回调会在队列恢复完成后执行
   void onQueueRestored(void Function() callback) {
     if (_didFinishInitialRestore) {
-      callback();
+      if (ref.mounted) callback();
     } else {
       _onQueueRestoredCallbacks.add(callback);
     }
+  }
+
+  // ==================== 随机播放顺序辅助 ====================
+
+  bool _isValidShuffleOrder(List<int> order, int length) {
+    if (order.length != length) return false;
+    final seen = <int>{};
+    for (final idx in order) {
+      if (idx < 0 || idx >= length || !seen.add(idx)) return false;
+    }
+    return true;
+  }
+
+  List<int> _generateShuffleOrder(int length, {int? currentIndex}) {
+    if (length <= 0) return const [];
+    final indices = List<int>.generate(length, (i) => i);
+    if (currentIndex != null && currentIndex >= 0 && currentIndex < length) {
+      indices.remove(currentIndex);
+      indices.shuffle(_random);
+      indices.insert(0, currentIndex);
+    } else {
+      indices.shuffle(_random);
+    }
+    return indices;
+  }
+
+  /// 获取当前有效的随机播放顺序；如果处于 shuffle 模式且顺序未初始化/失效，立即生成并写回 state。
+  List<int> _ensureShuffleOrder(PlayQueue q) {
+    if (_isValidShuffleOrder(q.shuffleOrder, q.tracks.length)) {
+      return q.shuffleOrder;
+    }
+    final generated = _generateShuffleOrder(
+      q.tracks.length,
+      currentIndex: q.currentIndex,
+    );
+    state = state.copyWith(queue: q.copyWith(shuffleOrder: generated));
+    unawaited(_saveToStorage());
+    return generated;
+  }
+
+  List<int> _shuffleOrderForQueue(
+    PlayMode mode,
+    int length, {
+    int? currentIndex,
+  }) {
+    if (mode != PlayMode.shuffle || length <= 0) return const [];
+    return _generateShuffleOrder(length, currentIndex: currentIndex);
+  }
+
+  List<int> _remapShuffleOrderOnRemove(
+    PlayQueue q,
+    int removedIndex,
+    int newLength,
+    int newCurrentIndex,
+  ) {
+    if (q.playMode != PlayMode.shuffle || newLength <= 0) return const [];
+    if (!_isValidShuffleOrder(q.shuffleOrder, q.tracks.length)) {
+      return _generateShuffleOrder(newLength, currentIndex: newCurrentIndex);
+    }
+    final remapped = <int>[];
+    for (final idx in q.shuffleOrder) {
+      if (idx == removedIndex) continue;
+      remapped.add(idx > removedIndex ? idx - 1 : idx);
+    }
+    return _isValidShuffleOrder(remapped, newLength)
+        ? remapped
+        : _generateShuffleOrder(newLength, currentIndex: newCurrentIndex);
+  }
+
+  List<int> _remapShuffleOrderOnReorder(
+    PlayQueue q,
+    int oldIndex,
+    int newIndex,
+    int newCurrentIndex,
+  ) {
+    if (q.playMode != PlayMode.shuffle || q.tracks.isEmpty) return const [];
+    if (!_isValidShuffleOrder(q.shuffleOrder, q.tracks.length)) {
+      return _generateShuffleOrder(
+        q.tracks.length,
+        currentIndex: newCurrentIndex,
+      );
+    }
+    final remapped = q.shuffleOrder.map((idx) {
+      if (idx == oldIndex) return newIndex;
+      if (oldIndex < newIndex && idx > oldIndex && idx <= newIndex) {
+        return idx - 1;
+      }
+      if (oldIndex > newIndex && idx >= newIndex && idx < oldIndex) {
+        return idx + 1;
+      }
+      return idx;
+    }).toList();
+    return _isValidShuffleOrder(remapped, q.tracks.length)
+        ? remapped
+        : _generateShuffleOrder(q.tracks.length, currentIndex: newCurrentIndex);
   }
 
   // ==================== Getters ====================
@@ -108,18 +201,83 @@ class QueueViewModel extends _$QueueViewModel {
   int get length => state.queue?.tracks.length ?? 0;
 
   /// 是否有下一首
-  bool get hasNext =>
-      state.queue != null && state.queue!.currentIndex < state.queue!.tracks.length - 1;
+  bool get hasNext {
+    final q = state.queue;
+    if (q == null || q.tracks.isEmpty) return false;
+    if (q.playMode == PlayMode.shuffle &&
+        _isValidShuffleOrder(q.shuffleOrder, q.tracks.length)) {
+      final pos = q.shuffleOrder.indexOf(q.currentIndex);
+      if (pos == -1) return true;
+      return pos < q.shuffleOrder.length - 1;
+    }
+    return q.currentIndex < q.tracks.length - 1;
+  }
 
   /// 是否有上一首
-  bool get hasPrevious => state.queue != null && state.queue!.currentIndex > 0;
+  bool get hasPrevious {
+    final q = state.queue;
+    if (q == null || q.tracks.isEmpty) return false;
+    if (q.playMode == PlayMode.shuffle &&
+        _isValidShuffleOrder(q.shuffleOrder, q.tracks.length)) {
+      final pos = q.shuffleOrder.indexOf(q.currentIndex);
+      return pos > 0;
+    }
+    return q.currentIndex > 0;
+  }
 
-  /// 下一首索引
-  int get nextIndex => hasNext ? state.queue!.currentIndex + 1 : 0;
+  /// 下一首索引（队列为空时返回 -1）
+  int get nextIndex {
+    final q = state.queue;
+    if (q == null || q.tracks.isEmpty) return -1;
+    if (q.playMode == PlayMode.shuffle &&
+        _isValidShuffleOrder(q.shuffleOrder, q.tracks.length)) {
+      final pos = q.shuffleOrder.indexOf(q.currentIndex);
+      if (pos == -1) return q.shuffleOrder.first;
+      return pos < q.shuffleOrder.length - 1
+          ? q.shuffleOrder[pos + 1]
+          : q.shuffleOrder.first;
+    }
+    return q.currentIndex < q.tracks.length - 1 ? q.currentIndex + 1 : 0;
+  }
 
-  /// 上一首索引
-  int get previousIndex =>
-      hasPrevious ? state.queue!.currentIndex - 1 : (state.queue!.tracks.length - 1);
+  /// 上一首索引（队列为空时返回 -1）
+  int get previousIndex {
+    final q = state.queue;
+    if (q == null || q.tracks.isEmpty) return -1;
+    if (q.playMode == PlayMode.shuffle &&
+        _isValidShuffleOrder(q.shuffleOrder, q.tracks.length)) {
+      final pos = q.shuffleOrder.indexOf(q.currentIndex);
+      if (pos <= 0) return q.shuffleOrder.last;
+      return q.shuffleOrder[pos - 1];
+    }
+    return q.currentIndex > 0 ? q.currentIndex - 1 : q.tracks.length - 1;
+  }
+
+  /// 解析下一首索引（在随机模式下会自动确保 shuffleOrder 有效）
+  int resolveNextIndex() {
+    final q = state.queue;
+    if (q == null || q.tracks.isEmpty) return -1;
+    if (q.playMode == PlayMode.shuffle) {
+      final order = _ensureShuffleOrder(q);
+      final pos = order.indexOf(q.currentIndex);
+      if (pos == -1) return order.first;
+      return pos < order.length - 1 ? order[pos + 1] : order.first;
+    }
+    return q.currentIndex < q.tracks.length - 1 ? q.currentIndex + 1 : 0;
+  }
+
+  /// 解析上一首索引（在随机模式下会自动确保 shuffleOrder 有效）
+  int resolvePreviousIndex() {
+    final q = state.queue;
+    if (q == null || q.tracks.isEmpty) return -1;
+    if (q.playMode == PlayMode.shuffle) {
+      final order = _ensureShuffleOrder(q);
+      final pos = order.indexOf(q.currentIndex);
+      if (pos <= 0) return order.last;
+      return order[pos - 1];
+    }
+    return q.currentIndex > 0 ? q.currentIndex - 1 : q.tracks.length - 1;
+  }
 
   // ==================== 队列操作 ====================
 
@@ -129,11 +287,17 @@ class QueueViewModel extends _$QueueViewModel {
     int initialIndex = -1,
   }) async {
     _markQueueMutated();
+    final playMode = state.queue?.playMode ?? PlayMode.sequence;
     state = state.copyWith(
       queue: PlayQueue(
         tracks: queue,
         currentIndex: initialIndex,
-        playMode: state.queue?.playMode ?? PlayMode.sequence,
+        playMode: playMode,
+        shuffleOrder: _shuffleOrderForQueue(
+          playMode,
+          queue.length,
+          currentIndex: initialIndex,
+        ),
         source: state.queue?.source,
       ),
     );
@@ -151,11 +315,17 @@ class QueueViewModel extends _$QueueViewModel {
     int initialIndex = -1,
   }) async {
     _markQueueMutated();
+    final playMode = state.queue?.playMode ?? PlayMode.sequence;
     state = state.copyWith(
       queue: PlayQueue(
         tracks: queue,
         currentIndex: initialIndex,
-        playMode: state.queue?.playMode ?? PlayMode.sequence,
+        playMode: playMode,
+        shuffleOrder: _shuffleOrderForQueue(
+          playMode,
+          queue.length,
+          currentIndex: initialIndex,
+        ),
         source: source,
       ),
     );
@@ -171,16 +341,21 @@ class QueueViewModel extends _$QueueViewModel {
   void togglePlayMode() {
     final q = state.queue;
     if (q == null) return;
-    final newMode = q.playMode.next();
-    state = state.copyWith(queue: q.copyWith(playMode: newMode));
-    AppLogger.info('QueueViewModel', '切换播放模式: ${newMode.displayName}');
+    setPlayMode(q.playMode.next());
   }
 
   /// 设置播放模式
   void setPlayMode(PlayMode mode) {
     final q = state.queue;
     if (q == null) return;
-    state = state.copyWith(queue: q.copyWith(playMode: mode));
+    _markQueueMutated();
+    final shuffleOrder = mode == PlayMode.shuffle
+        ? _generateShuffleOrder(q.tracks.length, currentIndex: q.currentIndex)
+        : const <int>[];
+    state = state.copyWith(
+      queue: q.copyWith(playMode: mode, shuffleOrder: shuffleOrder),
+    );
+    unawaited(_saveToStorage());
     AppLogger.info('QueueViewModel', '设置播放模式: ${mode.displayName}');
   }
 
@@ -197,7 +372,7 @@ class QueueViewModel extends _$QueueViewModel {
   }) async {
     _markQueueMutated();
 
-    final q = state.queue ?? PlayQueue(tracks: [], currentIndex: -1);
+    final q = state.queue ?? const PlayQueue(tracks: [], currentIndex: -1);
     final newTracks = List<PlayableAudio>.from(q.tracks);
 
     int newIndex = q.currentIndex;
@@ -214,7 +389,17 @@ class QueueViewModel extends _$QueueViewModel {
       }
     }
 
-    state = state.copyWith(queue: q.copyWith(tracks: newTracks, currentIndex: newIndex));
+    final newShuffleOrder = q.playMode == PlayMode.shuffle
+        ? _generateShuffleOrder(newTracks.length, currentIndex: newIndex)
+        : const <int>[];
+
+    state = state.copyWith(
+      queue: q.copyWith(
+        tracks: newTracks,
+        currentIndex: newIndex,
+        shuffleOrder: newShuffleOrder,
+      ),
+    );
 
     await _saveToStorage();
     AppLogger.info(
@@ -227,17 +412,23 @@ class QueueViewModel extends _$QueueViewModel {
   Future<void> addAll(List<PlayableAudio> playables) async {
     _markQueueMutated();
 
-    final q = state.queue ?? PlayQueue(tracks: [], currentIndex: -1);
+    final q = state.queue ?? const PlayQueue(tracks: [], currentIndex: -1);
     final newTracks = List<PlayableAudio>.from(q.tracks);
+    final existingIds = q.tracks.map((p) => p.id).toSet();
 
     for (final playable in playables) {
-      // 检查是否已存在
-      if (!newTracks.any((p) => p.id == playable.id)) {
+      if (existingIds.add(playable.id)) {
         newTracks.add(playable);
       }
     }
 
-    state = state.copyWith(queue: q.copyWith(tracks: newTracks));
+    final newShuffleOrder = q.playMode == PlayMode.shuffle
+        ? _generateShuffleOrder(newTracks.length, currentIndex: q.currentIndex)
+        : const <int>[];
+
+    state = state.copyWith(
+      queue: q.copyWith(tracks: newTracks, shuffleOrder: newShuffleOrder),
+    );
 
     await _saveToStorage();
     AppLogger.info('QueueViewModel', '批量添加 ${playables.length} 首音频');
@@ -252,7 +443,7 @@ class QueueViewModel extends _$QueueViewModel {
 
     _markQueueMutated();
 
-    final q = state.queue ?? PlayQueue(tracks: [], currentIndex: -1);
+    final q = state.queue ?? const PlayQueue(tracks: [], currentIndex: -1);
 
     // 组内去重，避免同一音频重复入列
     final addedIds = <String>{};
@@ -266,8 +457,16 @@ class QueueViewModel extends _$QueueViewModel {
       ...q.tracks.where((p) => !addedIds.contains(p.id)),
     ];
 
+    final newShuffleOrder = q.playMode == PlayMode.shuffle
+        ? _generateShuffleOrder(newTracks.length, currentIndex: 0)
+        : const <int>[];
+
     state = state.copyWith(
-      queue: q.copyWith(tracks: newTracks, currentIndex: 0),
+      queue: q.copyWith(
+        tracks: newTracks,
+        currentIndex: 0,
+        shuffleOrder: newShuffleOrder,
+      ),
     );
 
     await _saveToStorage();
@@ -289,19 +488,75 @@ class QueueViewModel extends _$QueueViewModel {
     final newTracks = List<PlayableAudio>.from(q.tracks);
     newTracks.removeAt(index);
 
-    // 调整当前索引
+    final hasPlayback = ref.exists(playbackViewModelProvider);
+    final wasPlaying =
+        hasPlayback && ref.read(playbackViewModelProvider).isPlaying;
+
+    if (newTracks.isEmpty) {
+      state = state.copyWith(queue: null);
+      await _saveToStorage();
+      if (ref.mounted && ref.exists(playbackViewModelProvider)) {
+        await ref.read(playbackViewModelProvider.notifier).stop();
+      }
+      AppLogger.info('QueueViewModel', '移除索引 $index 后队列为空');
+      return;
+    }
+
     int newIndex = q.currentIndex;
+    bool shouldPlayReplacement = false;
+    bool shouldStopPlayback = false;
+    bool indexShifted = false;
+
+    final remappedShuffle = _remapShuffleOrderOnRemove(
+      q,
+      index,
+      newTracks.length,
+      newIndex,
+    );
+
     if (q.currentIndex == index) {
-      // 删除的是当前播放项，重置索引
-      newIndex = -1;
+      if (wasPlaying) {
+        if (q.playMode == PlayMode.shuffle && remappedShuffle.isNotEmpty) {
+          final oldPos = q.shuffleOrder.indexOf(index);
+          newIndex = (oldPos >= 0 && oldPos < remappedShuffle.length)
+              ? remappedShuffle[oldPos]
+              : remappedShuffle.first;
+        } else {
+          newIndex = index < newTracks.length ? index : 0;
+        }
+        shouldPlayReplacement = true;
+      } else {
+        newIndex = -1;
+        shouldStopPlayback = true;
+      }
     } else if (q.currentIndex > index) {
       // 删除的是当前项之前的项，索引前移
       newIndex--;
+      indexShifted = true;
     }
 
-    state = state.copyWith(queue: q.copyWith(tracks: newTracks, currentIndex: newIndex));
+    state = state.copyWith(
+      queue: q.copyWith(
+        tracks: newTracks,
+        currentIndex: newIndex,
+        shuffleOrder: remappedShuffle,
+      ),
+    );
 
     await _saveToStorage();
+    if (!ref.mounted) return;
+
+    if (ref.exists(playbackViewModelProvider)) {
+      final playbackNotifier = ref.read(playbackViewModelProvider.notifier);
+      if (shouldPlayReplacement && newIndex >= 0 && newIndex < newTracks.length) {
+        await playbackNotifier.play(newTracks[newIndex], index: newIndex);
+      } else if (shouldStopPlayback) {
+        await playbackNotifier.stop();
+      } else if (indexShifted) {
+        playbackNotifier.syncCurrentIndex(newIndex);
+      }
+    }
+
     AppLogger.info('QueueViewModel', '移除索引 $index 的音频');
   }
 
@@ -325,7 +580,9 @@ class QueueViewModel extends _$QueueViewModel {
     await _saveToStorage();
 
     // 通知播放器停止，回到无播放内容状态
-    ref.read(playbackViewModelProvider.notifier).stop();
+    if (ref.mounted && ref.exists(playbackViewModelProvider)) {
+      await ref.read(playbackViewModelProvider.notifier).stop();
+    }
 
     AppLogger.info('QueueViewModel', '清空播放队列');
   }
@@ -346,6 +603,7 @@ class QueueViewModel extends _$QueueViewModel {
 
     _markQueueMutated();
     state = state.copyWith(queue: q.copyWith(currentIndex: index));
+    unawaited(_saveToStorage());
     AppLogger.debug('QueueViewModel', '设置当前索引: $index');
   }
 
@@ -374,11 +632,29 @@ class QueueViewModel extends _$QueueViewModel {
       newCurrentIndex++;
     }
 
+    final newShuffleOrder = _remapShuffleOrderOnReorder(
+      q,
+      oldIndex,
+      newIndex,
+      newCurrentIndex,
+    );
+
     state = state.copyWith(
-      queue: q.copyWith(tracks: newTracks, currentIndex: newCurrentIndex),
+      queue: q.copyWith(
+        tracks: newTracks,
+        currentIndex: newCurrentIndex,
+        shuffleOrder: newShuffleOrder,
+      ),
     );
 
     await _saveToStorage();
+    if (ref.mounted &&
+        newCurrentIndex != q.currentIndex &&
+        ref.exists(playbackViewModelProvider)) {
+      ref
+          .read(playbackViewModelProvider.notifier)
+          .syncCurrentIndex(newCurrentIndex);
+    }
     AppLogger.info('QueueViewModel', '拖拽排序: $oldIndex -> $newIndex');
   }
 
@@ -394,43 +670,61 @@ class QueueViewModel extends _$QueueViewModel {
     }
 
     final q = state.queue!;
+    final existingIndex = q.tracks.indexWhere((p) => p.id == playable.id);
+
+    // 如果要插队的就是当前正在播放的曲目，保持原位不动，避免索引越界
+    if (existingIndex != -1 && existingIndex == q.currentIndex) {
+      AppLogger.debug('QueueViewModel', '曲目已在当前播放位置，跳过插队: ${playable.title}');
+      return;
+    }
+
     final newTracks = List<PlayableAudio>.from(q.tracks);
-    final insertIndex = q.currentIndex + 1;
-
-    // 检查是否已存在
-    final existingIndex = newTracks.indexWhere((p) => p.id == playable.id);
-
-    // 边界情况：如果 currentIndex == -1，重置为 0
-    int newCurrentIndex = q.currentIndex == -1 ? 0 : q.currentIndex;
+    int newCurrentIndex = q.currentIndex;
 
     if (existingIndex != -1) {
-      // 已存在，需要先移除
       newTracks.removeAt(existingIndex);
-
-      // 调整 currentIndex：如果移除位置在当前播放位置之前，需要 -1
-      if (existingIndex < newCurrentIndex) {
+      if (newCurrentIndex >= 0 && existingIndex < newCurrentIndex) {
         newCurrentIndex--;
       }
+    }
 
-      // 重新计算插入位置（因为移除可能改变了索引）
-      final adjustedInsertIndex = (existingIndex < insertIndex) ? insertIndex - 1 : insertIndex;
+    final targetInsertIndex =
+        newCurrentIndex >= 0 ? newCurrentIndex + 1 : 0;
+    newTracks.insert(targetInsertIndex, playable);
 
-      newTracks.insert(adjustedInsertIndex, playable);
-
-      // 如果插入位置在当前播放位置之前或等于当前位置，需要 +1
-      if (adjustedInsertIndex <= newCurrentIndex) {
-        newCurrentIndex++;
+    List<int> newShuffleOrder = const [];
+    if (q.playMode == PlayMode.shuffle) {
+      newShuffleOrder = _generateShuffleOrder(
+        newTracks.length,
+        currentIndex: newCurrentIndex,
+      );
+      // 在随机模式下也将插队曲目放到当前播放曲目的下一位
+      if (newCurrentIndex >= 0 && newShuffleOrder.length > 1) {
+        newShuffleOrder.remove(targetInsertIndex);
+        final currentPos = newShuffleOrder.indexOf(newCurrentIndex);
+        newShuffleOrder.insert(
+          currentPos >= 0 ? currentPos + 1 : 0,
+          targetInsertIndex,
+        );
       }
-    } else {
-      // 不存在，直接插入
-      newTracks.insert(insertIndex, playable);
     }
 
     state = state.copyWith(
-      queue: q.copyWith(tracks: newTracks, currentIndex: newCurrentIndex),
+      queue: q.copyWith(
+        tracks: newTracks,
+        currentIndex: newCurrentIndex,
+        shuffleOrder: newShuffleOrder,
+      ),
     );
 
     await _saveToStorage();
+    if (ref.mounted &&
+        newCurrentIndex != q.currentIndex &&
+        ref.exists(playbackViewModelProvider)) {
+      ref
+          .read(playbackViewModelProvider.notifier)
+          .syncCurrentIndex(newCurrentIndex);
+    }
     AppLogger.info('QueueViewModel', '插队播放: ${playable.title}');
   }
 
@@ -444,6 +738,7 @@ class QueueViewModel extends _$QueueViewModel {
     _markQueueMutated();
     final playable = LocalPlayable(audio);
     await add(playable, playImmediately: playImmediately);
+    if (!ref.mounted) return;
 
     // 更新本地音频列表
     final newLocalAudios = List<LocalAudio>.from(state.localAudios);
@@ -458,28 +753,78 @@ class QueueViewModel extends _$QueueViewModel {
   /// 移除本地音频
   Future<void> removeLocalAudio(String filePath) async {
     _markQueueMutated();
-    final newLocalAudios = state.localAudios.where((a) => a.filePath != filePath).toList();
+    final newLocalAudios = state.localAudios
+        .where((a) => a.filePath != filePath)
+        .toList();
 
     // 同时从队列中移除
     final q = state.queue;
-    if (q != null) {
-      final newTracks = q.tracks.where((p) => p.url != filePath).toList();
+    bool removedCurrent = false;
+    int? shiftedIndex;
 
-      // 重新计算索引
-      int newIndex = q.currentIndex;
-      if (q.currentIndex >= newTracks.length) {
-        newIndex = newTracks.isEmpty ? -1 : newTracks.length - 1;
+    if (q != null) {
+      final newTracks = <PlayableAudio>[];
+      int removedBeforeCurrent = 0;
+
+      for (int i = 0; i < q.tracks.length; i++) {
+        final track = q.tracks[i];
+        if (track.url == filePath) {
+          if (i == q.currentIndex) {
+            removedCurrent = true;
+          } else if (q.currentIndex >= 0 && i < q.currentIndex) {
+            removedBeforeCurrent++;
+          }
+        } else {
+          newTracks.add(track);
+        }
       }
+
+      int newIndex;
+      if (newTracks.isEmpty || removedCurrent) {
+        newIndex = -1;
+      } else if (q.currentIndex >= 0) {
+        newIndex = (q.currentIndex - removedBeforeCurrent).clamp(
+          0,
+          newTracks.length - 1,
+        );
+        if (newIndex != q.currentIndex) {
+          shiftedIndex = newIndex;
+        }
+      } else {
+        newIndex = -1;
+      }
+
+      final newShuffleOrder = q.playMode == PlayMode.shuffle && newTracks.isNotEmpty
+          ? _generateShuffleOrder(newTracks.length, currentIndex: newIndex)
+          : const <int>[];
 
       state = state.copyWith(
         localAudios: newLocalAudios,
-        queue: newTracks.isEmpty ? null : q.copyWith(tracks: newTracks, currentIndex: newIndex),
+        queue: newTracks.isEmpty
+            ? null
+            : q.copyWith(
+                tracks: newTracks,
+                currentIndex: newIndex,
+                shuffleOrder: newShuffleOrder,
+              ),
       );
     } else {
       state = state.copyWith(localAudios: newLocalAudios);
     }
 
     await _saveToStorage();
+    if (!ref.mounted) return;
+
+    if (ref.exists(playbackViewModelProvider)) {
+      if (removedCurrent) {
+        await ref.read(playbackViewModelProvider.notifier).stop();
+      } else if (shiftedIndex != null) {
+        ref
+            .read(playbackViewModelProvider.notifier)
+            .syncCurrentIndex(shiftedIndex);
+      }
+    }
+
     AppLogger.info('QueueViewModel', '移除本地音频: $filePath');
   }
 
@@ -513,7 +858,6 @@ class QueueViewModel extends _$QueueViewModel {
 
   /// 从存储加载
   Future<void> _loadFromStorage() async {
-    _isRestoringFromStorage = true;
     try {
       final json = _storage!.getString(StorageKeys.unifiedPlaylist);
       if (json == null || json.isEmpty) return;
@@ -544,24 +888,25 @@ class QueueViewModel extends _$QueueViewModel {
     } catch (e) {
       AppLogger.error('QueueViewModel', '加载播放队列失败: $e');
     } finally {
-      _isRestoringFromStorage = false;
       _didFinishInitialRestore = true;
 
-      // 执行恢复完成回调
-      for (final callback in _onQueueRestoredCallbacks) {
-        callback();
+      if (ref.mounted) {
+        final callbacks = List<void Function()>.from(_onQueueRestoredCallbacks);
+        _onQueueRestoredCallbacks.clear();
+        for (final callback in callbacks) {
+          if (!ref.mounted) break;
+          callback();
+        }
+      } else {
+        _onQueueRestoredCallbacks.clear();
       }
-      _onQueueRestoredCallbacks.clear();
     }
   }
 
   void _markQueueMutated() {
-    if (_isRestoringFromStorage && !_didFinishInitialRestore) {
+    if (!_didFinishInitialRestore) {
       _skipInitialRestore = true;
     }
-    // 用户主动操作时递增版本号，使旧的自动恢复回调失效
-    _restoreVersion++;
-    AppLogger.debug('QueueViewModel', '用户操作，恢复版本号递增至: $_restoreVersion');
   }
 
   /// 保存播放位置

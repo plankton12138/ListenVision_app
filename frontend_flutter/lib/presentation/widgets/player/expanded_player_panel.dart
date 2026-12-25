@@ -36,13 +36,7 @@ class ExpandedPlayerPanel extends ConsumerWidget {
               _buildTrackTitle(context, playbackState),
               const SizedBox(height: 16),
               // 4. 进度条
-              Consumer(
-                builder: (context, ref, _) => _buildProgressSection(
-                  context,
-                  ref.watch(playbackViewModelProvider),
-                  ref,
-                ),
-              ),
+              const _ExpandedProgressSection(),
               const SizedBox(height: 8),
               // 5. 控制按钮
               _buildControls(context, playbackState, queueState, ref),
@@ -132,64 +126,6 @@ class ExpandedPlayerPanel extends ConsumerWidget {
               textAlign: TextAlign.center,
             ),
           ),
-      ],
-    );
-  }
-
-  /// 进度条 + 时间显示
-  Widget _buildProgressSection(
-    BuildContext context,
-    PlaybackState state,
-    WidgetRef ref,
-  ) {
-    final duration = state.duration ?? Duration.zero;
-    final position = state.position;
-    final hasValidDuration = duration > Duration.zero;
-
-    return Column(
-      children: [
-        SliderTheme(
-          data: SliderTheme.of(context).copyWith(
-            trackHeight: 4,
-            thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 6),
-          ),
-          child: Slider(
-            value: hasValidDuration
-                ? (position.inMilliseconds / duration.inMilliseconds).clamp(
-                    0.0,
-                    1.0,
-                  )
-                : 0.0,
-            onChanged: hasValidDuration
-                ? (value) {
-                    final seekPos = Duration(
-                      milliseconds: (value * duration.inMilliseconds).round(),
-                    );
-                    ref.read(playbackViewModelProvider.notifier).seek(seekPos);
-                  }
-                : null,
-          ),
-        ),
-        Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 16),
-          child: Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            children: [
-              Text(
-                position.toString().split('.')[0],
-                style: const TextStyle(fontSize: 12, fontFamily: 'monospace'),
-              ),
-              Text(
-                hasValidDuration ? duration.toString().split('.')[0] : '--:--',
-                style: TextStyle(
-                  fontSize: 12,
-                  fontFamily: 'monospace',
-                  color: Theme.of(context).colorScheme.onSurfaceVariant,
-                ),
-              ),
-            ],
-          ),
-        ),
       ],
     );
   }
@@ -285,6 +221,91 @@ class ExpandedPlayerPanel extends ConsumerWidget {
             Navigator.of(context).pop();
             context.go('/history');
           },
+        ),
+      ],
+    );
+  }
+}
+
+/// 进度条 + 时间显示（拖拽期间本地暂存进度，松手时触发 seek）
+class _ExpandedProgressSection extends ConsumerStatefulWidget {
+  const _ExpandedProgressSection();
+
+  @override
+  ConsumerState<_ExpandedProgressSection> createState() =>
+      _ExpandedProgressSectionState();
+}
+
+class _ExpandedProgressSectionState
+    extends ConsumerState<_ExpandedProgressSection> {
+  double? _dragRatio;
+
+  @override
+  Widget build(BuildContext context) {
+    final state = ref.watch(playbackViewModelProvider);
+    final duration = state.duration ?? Duration.zero;
+    final position = state.position;
+    final hasValidDuration = duration > Duration.zero;
+
+    final currentRatio = hasValidDuration
+        ? (position.inMilliseconds / duration.inMilliseconds).clamp(0.0, 1.0)
+        : 0.0;
+    final sliderValue = (_dragRatio ?? currentRatio).clamp(0.0, 1.0);
+    final displayPosition = hasValidDuration && _dragRatio != null
+        ? Duration(
+            milliseconds: (_dragRatio! * duration.inMilliseconds).round(),
+          )
+        : position;
+
+    return Column(
+      children: [
+        SliderTheme(
+          data: SliderTheme.of(context).copyWith(
+            trackHeight: 4,
+            thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 6),
+          ),
+          child: Slider(
+            value: sliderValue,
+            onChanged: hasValidDuration
+                ? (value) {
+                    setState(() {
+                      _dragRatio = value.clamp(0.0, 1.0);
+                    });
+                  }
+                : null,
+            onChangeEnd: hasValidDuration
+                ? (value) {
+                    final clamped = value.clamp(0.0, 1.0);
+                    final seekPos = Duration(
+                      milliseconds: (clamped * duration.inMilliseconds).round(),
+                    );
+                    setState(() {
+                      _dragRatio = null;
+                    });
+                    ref.read(playbackViewModelProvider.notifier).seek(seekPos);
+                  }
+                : null,
+          ),
+        ),
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 16),
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: [
+              Text(
+                displayPosition.toString().split('.')[0],
+                style: const TextStyle(fontSize: 12, fontFamily: 'monospace'),
+              ),
+              Text(
+                hasValidDuration ? duration.toString().split('.')[0] : '--:--',
+                style: TextStyle(
+                  fontSize: 12,
+                  fontFamily: 'monospace',
+                  color: Theme.of(context).colorScheme.onSurfaceVariant,
+                ),
+              ),
+            ],
+          ),
         ),
       ],
     );

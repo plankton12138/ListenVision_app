@@ -57,14 +57,15 @@ abstract class PlayHistory with _$PlayHistory {
 
     PlaySource? source;
     final sourceType = json['source_type'] as String?;
-    final sourceId = json['source_id'] as String?;
+    final originId =
+        json['origin_id'] as String? ?? json['source_id'] as String?;
     if (sourceType != null) {
       switch (sourceType) {
         case 'playlist':
-          source = PlaySource.playlist(sourceId ?? '');
+          source = PlaySource.playlist(originId ?? '');
           break;
         case 'search':
-          source = PlaySource.search(sourceId ?? '');
+          source = PlaySource.search(originId ?? '');
           break;
         case 'history':
           source = const PlaySource.history();

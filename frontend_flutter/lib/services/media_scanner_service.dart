@@ -22,9 +22,9 @@ class MediaScannerService {
   MediaScannerPlatform _createScanner() {
     if (kIsWeb) {
       return WebMediaScanner();
-    } else if (Platform.isAndroid) {
+    } else if (Platform.isAndroid || Platform.isIOS) {
       return AndroidMediaScanner(_repository);
-    } else if (Platform.isWindows) {
+    } else if (Platform.isWindows || Platform.isLinux || Platform.isMacOS) {
       return WindowsMediaScanner(_repository);
     } else {
       return WebMediaScanner();

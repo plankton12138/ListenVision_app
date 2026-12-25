@@ -59,7 +59,7 @@ final class MetadataViewModelProvider
   }
 }
 
-String _$metadataViewModelHash() => r'b364b432b2ec4bc9b9f45dc780b7950dae18ea3a';
+String _$metadataViewModelHash() => r'60ce2719bf19f8698e06bbe782d528f3ed75f0a7';
 
 /// 元数据加载 ViewModel
 ///
@@ -131,4 +131,4 @@ final class MetadataServiceProvider
   }
 }
 
-String _$metadataServiceHash() => r'4e369d92cdc6db79b26c115d2eb0ca55aebc1a5b';
+String _$metadataServiceHash() => r'7da8eba25dc94260a18eaf39ff7397fabaa39e8a';

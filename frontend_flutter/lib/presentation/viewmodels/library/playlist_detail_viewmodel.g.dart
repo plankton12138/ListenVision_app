@@ -62,7 +62,7 @@ final class PlaylistDetailViewModelProvider
 }
 
 String _$playlistDetailViewModelHash() =>
-    r'51687baf320cb58bb19581644b304734c9c5e922';
+    r'd8301a0b069ac89f943da2db8aba4acb7bb054ef';
 
 /// 歌单详情 ViewModel（Riverpod 3.0 AsyncNotifier 模式）
 ///
@@ -123,56 +123,3 @@ abstract class _$PlaylistDetailViewModel
     element.handleCreate(ref, () => build(_$args));
   }
 }
-
-/// Provider定义
-
-@ProviderFor(playlistRepository)
-final playlistRepositoryProvider = PlaylistRepositoryProvider._();
-
-/// Provider定义
-
-final class PlaylistRepositoryProvider
-    extends
-        $FunctionalProvider<
-          PlaylistRepository,
-          PlaylistRepository,
-          PlaylistRepository
-        >
-    with $Provider<PlaylistRepository> {
-  /// Provider定义
-  PlaylistRepositoryProvider._()
-    : super(
-        from: null,
-        argument: null,
-        retry: null,
-        name: r'playlistRepositoryProvider',
-        isAutoDispose: true,
-        dependencies: null,
-        $allTransitiveDependencies: null,
-      );
-
-  @override
-  String debugGetCreateSourceHash() => _$playlistRepositoryHash();
-
-  @$internal
-  @override
-  $ProviderElement<PlaylistRepository> $createElement(
-    $ProviderPointer pointer,
-  ) => $ProviderElement(pointer);
-
-  @override
-  PlaylistRepository create(Ref ref) {
-    return playlistRepository(ref);
-  }
-
-  /// {@macro riverpod.override_with_value}
-  Override overrideWithValue(PlaylistRepository value) {
-    return $ProviderOverride(
-      origin: this,
-      providerOverride: $SyncValueProvider<PlaylistRepository>(value),
-    );
-  }
-}
-
-String _$playlistRepositoryHash() =>
-    r'0a26317aff8d4e4c62085bd2cc2f9bcaca55a160';

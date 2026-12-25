@@ -223,6 +223,11 @@ class _SearchPageState extends ConsumerState<SearchPage> {
 
       // 整组分P置于播放列表首位，第一首为当前播放项
       await queueNotifier.addAllAndPlayFirst(playables);
+      if (playables.isNotEmpty) {
+        await ref
+            .read(playbackViewModelProvider.notifier)
+            .play(playables.first, index: 0);
+      }
 
       if (mounted) {
         SnackbarHelper.showToast('已添加 ${pages.length} 首到播放队列');
@@ -439,20 +444,13 @@ class _SearchPageState extends ConsumerState<SearchPage> {
                 initial: (_) => _buildInitialState(),
                 loading: (_) =>
                     const Center(child: CircularProgressIndicator()),
-                resultsLoaded: (data) {
-                  // DEBUG: 打印搜索结果变化
-                  AppLogger.debug(
-                    'SearchPage',
-                    '渲染结果: page=${data.currentPage}, results.length=${data.results.length}, first bvid=${data.results.isNotEmpty ? data.results.first.bvid : "empty"}',
-                  );
-                  return _buildResultsList(
-                    data.results,
-                    data.currentPage,
-                    data.pageSize,
-                    data.totalCount,
-                    data.hasMore,
-                  );
-                },
+                resultsLoaded: (data) => _buildResultsList(
+                  data.results,
+                  data.currentPage,
+                  data.pageSize,
+                  data.totalCount,
+                  data.hasMore,
+                ),
                 idle: (data) =>
                     _buildIdleState(data.searchHistory, data.suggestions),
                 error: (data) => Center(child: Text('错误: ${data.message}')),
@@ -777,6 +775,7 @@ class _SearchPageState extends ConsumerState<SearchPage> {
 
   Widget _buildHighlightedText(String htmlText, String plainText) {
     final regex = RegExp(r'<em class="suggest_high_light">(.*?)</em>');
+    final onSurface = Theme.of(context).colorScheme.onSurface;
     final spans = <TextSpan>[];
     var lastEnd = 0;
 
@@ -785,7 +784,7 @@ class _SearchPageState extends ConsumerState<SearchPage> {
         spans.add(
           TextSpan(
             text: htmlText.substring(lastEnd, match.start),
-            style: const TextStyle(color: Colors.black87),
+            style: TextStyle(color: onSurface),
           ),
         );
       }
@@ -793,7 +792,7 @@ class _SearchPageState extends ConsumerState<SearchPage> {
         TextSpan(
           text: match.group(1),
           style: TextStyle(
-            color: Theme.of(context).primaryColor,
+            color: Theme.of(context).colorScheme.primary,
             fontWeight: FontWeight.w500,
           ),
         ),
@@ -805,7 +804,7 @@ class _SearchPageState extends ConsumerState<SearchPage> {
       spans.add(
         TextSpan(
           text: htmlText.substring(lastEnd),
-          style: const TextStyle(color: Colors.black87),
+          style: TextStyle(color: onSurface),
         ),
       );
     }
@@ -815,7 +814,10 @@ class _SearchPageState extends ConsumerState<SearchPage> {
     }
 
     return RichText(
-      text: TextSpan(children: spans, style: const TextStyle(fontSize: 16)),
+      text: TextSpan(
+        children: spans,
+        style: TextStyle(fontSize: 16, color: onSurface),
+      ),
     );
   }
 

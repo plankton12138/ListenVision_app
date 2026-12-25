@@ -269,32 +269,34 @@ class ErrorUIHandler {
 
     final controller = TextEditingController(text: initialValue);
 
-    final result = await showDialog<String>(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: Text(title),
-        content: TextField(
-          controller: controller,
-          decoration: InputDecoration(hintText: hintText),
-          keyboardType: keyboardType,
-          obscureText: obscureText,
-          autofocus: true,
+    try {
+      final result = await showDialog<String>(
+        context: context,
+        builder: (context) => AlertDialog(
+          title: Text(title),
+          content: TextField(
+            controller: controller,
+            decoration: InputDecoration(hintText: hintText),
+            keyboardType: keyboardType,
+            obscureText: obscureText,
+            autofocus: true,
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(context).pop(),
+              child: Text(cancelText ?? '取消'),
+            ),
+            TextButton(
+              onPressed: () => Navigator.of(context).pop(controller.text),
+              child: Text(confirmText ?? '确定'),
+            ),
+          ],
         ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(context).pop(),
-            child: Text(cancelText ?? '取消'),
-          ),
-          TextButton(
-            onPressed: () => Navigator.of(context).pop(controller.text),
-            child: Text(confirmText ?? '确定'),
-          ),
-        ],
-      ),
-    );
-
-    controller.dispose();
-    return result;
+      );
+      return result;
+    } finally {
+      controller.dispose();
+    }
   }
 
   // ==================== 业务封装 ====================
@@ -479,7 +481,6 @@ class ErrorUIHandler {
   /// 从错误对象提取消息
   static String _extractMessage(dynamic error) {
     if (error is String) return error;
-    if (error is Exception) return error.toString();
     return ErrorHandler.parseErrorMessage(error);
   }
 

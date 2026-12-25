@@ -28,9 +28,13 @@ class ResumableDownloadService {
     Map<String, dynamic> saved = {};
     if (await sidecar.exists()) {
       try {
-        saved =
-            jsonDecode(await sidecar.readAsString()) as Map<String, dynamic>;
-      } on FormatException {
+        final decoded = jsonDecode(await sidecar.readAsString());
+        if (decoded is Map<String, dynamic>) {
+          saved = decoded;
+        } else if (decoded is Map) {
+          saved = decoded.map((k, v) => MapEntry(k.toString(), v));
+        }
+      } catch (_) {
         saved = {};
       }
     }
@@ -59,7 +63,15 @@ class ResumableDownloadService {
       ).firstMatch(response.headers.value('content-range') ?? '');
       final etag = response.headers.value('etag');
       final modified = response.headers.value('last-modified');
+
+      // 优先处理 200 完整响应：服务端返回 200 时直接截断重写，不因旧 ETag 变更而白白重发请求
+      final isFullResponse = response.statusCode == 200;
+      if (isFullResponse) {
+        offset = 0;
+      }
+
       final changed =
+          !isFullResponse &&
           offset > 0 &&
           ((saved['etag'] != null && etag != saved['etag']) ||
               (saved['etag'] == null && saved['lastModified'] != modified));
@@ -75,20 +87,14 @@ class ResumableDownloadService {
         offset = 0;
         continue;
       }
-      // 服务端忽略 Range 返回 200 时，必须截断旧文件。
-      if (response.statusCode == 200) offset = 0;
+
       final expected = response.statusCode == 206
           ? int.parse(range!.group(3)!)
           : int.tryParse(response.headers.value('content-length') ?? '') ?? 0;
-      await sidecar.writeAsString(
-        jsonEncode({
-          if (etag != null && !etag.startsWith('W/')) 'etag': etag,
-          'lastModified': ?modified,
-        }),
-        flush: true,
-      );
+
       var received = offset;
       var buffered = 0;
+      // 先打开/截断目标文件再写入 sidecar，避免 200 重写前崩溃留下“新 ETag + 旧字节”的不一致状态
       final sink = file.openWrite(
         mode: offset > 0 ? FileMode.append : FileMode.write,
       );
@@ -97,10 +103,21 @@ class ResumableDownloadService {
       var finished = false;
       unawaited(
         cancelToken.whenCancel.then((_) async {
-          if (!finished) await chunks.cancel();
+          if (!finished) {
+            try {
+              await chunks.cancel();
+            } catch (_) {}
+          }
         }),
       );
       try {
+        await sidecar.writeAsString(
+          jsonEncode({
+            if (etag != null && !etag.startsWith('W/')) 'etag': etag,
+            'lastModified': ?modified,
+          }),
+          flush: true,
+        );
         while (await chunks.moveNext()) {
           final chunk = chunks.current;
           _check(cancelToken);
@@ -120,8 +137,11 @@ class ResumableDownloadService {
         await sink.flush();
       } finally {
         finished = true;
-        await chunks.cancel();
-        await sink.close();
+        try {
+          await chunks.cancel();
+        } finally {
+          await sink.close();
+        }
       }
       _check(cancelToken);
       if (received == 0 || (expected > 0 && received != expected)) {

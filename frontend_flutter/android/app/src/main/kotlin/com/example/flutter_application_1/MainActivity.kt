@@ -2,6 +2,7 @@ package com.example.flutter_application_1
 
 import android.app.*
 import android.content.*
+import android.content.pm.ServiceInfo
 import android.media.*
 import android.media.session.MediaSession
 import android.media.session.PlaybackState
@@ -76,6 +77,20 @@ class PlaybackService : Service() {
     private var foreground = false
     private val channelId = "listenvision_playback"
     private val notificationId = 1701
+    private val wakeLockTimeoutMs = 10 * 60 * 1000L
+    private val wakeLockRefreshIntervalMs = 8 * 60 * 1000L
+    private val handler = Handler(Looper.getMainLooper())
+    private val wakeLockRefresher = object : Runnable {
+        override fun run() {
+            val data = PlaybackRuntime.snapshot
+            if (data["playing"] == true || data["loading"] == true) {
+                wakeLock.acquire(wakeLockTimeoutMs)
+                handler.postDelayed(this, wakeLockRefreshIntervalMs)
+            } else {
+                releaseWakeLock()
+            }
+        }
+    }
     private val noisy = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (intent?.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY) {
@@ -133,22 +148,80 @@ class PlaybackService : Service() {
         else registerReceiver(noisy, filter)
     }
 
-    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (!PlaybackRuntime.attached()) { stopSelf(); return START_NOT_STICKY }
-        if (intent?.action == "prepare") {
-            // 必须先进入前台，再申请 targetSdk 35+ 的音频焦点。
-            startForeground(notificationId, notification())
-            foreground = true
-            val granted = requestFocus()
-            PlaybackRuntime.pending.toList().forEach { it.success(granted) }
-            PlaybackRuntime.pending.clear()
-            if (granted) update() else stopSelf()
+    private fun enterForeground() {
+        val notif = notification()
+        if (Build.VERSION.SDK_INT >= 29) {
+            startForeground(
+                notificationId,
+                notif,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK,
+            )
         } else {
-            when (intent?.action) {
-                "play", "pause", "previous", "next", "stop" -> PlaybackRuntime.command(intent.action!!)
+            startForeground(notificationId, notif)
+        }
+        foreground = true
+    }
+
+    private fun refreshWakeLock() {
+        handler.removeCallbacks(wakeLockRefresher)
+        wakeLock.acquire(wakeLockTimeoutMs)
+        handler.postDelayed(wakeLockRefresher, wakeLockRefreshIntervalMs)
+    }
+
+    private fun releaseWakeLock() {
+        handler.removeCallbacks(wakeLockRefresher)
+        if (wakeLock.isHeld) {
+            wakeLock.release()
+        }
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (!PlaybackRuntime.attached()) {
+            // Android 8+ 通过 startForegroundService 启动时必须先调用 startForeground 再 stopSelf，
+            // 否则 5 秒后会抛出 ForegroundServiceDidNotStartInTimeException。
+            enterForeground()
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        when (val actionName = intent?.action) {
+            "prepare" -> {
+                // 必须先进入前台，再申请 targetSdk 35+ 的音频焦点。
+                enterForeground()
+                val granted = requestFocus()
+                PlaybackRuntime.pending.toList().forEach { it.success(granted) }
+                PlaybackRuntime.pending.clear()
+                if (granted) update() else stopSelf()
+            }
+            "play", "previous", "next" -> {
+                // 通知按钮在 API 26+ 使用 getForegroundService 触发，需立即进入前台以满足后台限制。
+                if (!foreground) enterForeground()
+                PlaybackRuntime.command(actionName)
+            }
+            "pause" -> {
+                if (!foreground) {
+                    enterForeground()
+                    if (PlaybackRuntime.snapshot["playing"] != true && PlaybackRuntime.snapshot["loading"] != true) {
+                        stopForeground(STOP_FOREGROUND_DETACH)
+                        foreground = false
+                    }
+                }
+                PlaybackRuntime.command(actionName)
+            }
+            "stop" -> {
+                if (!foreground) enterForeground()
+                PlaybackRuntime.command(actionName)
+                stopSelf()
             }
         }
         return START_NOT_STICKY
+    }
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        val data = PlaybackRuntime.snapshot
+        if (data["playing"] != true && data["loading"] != true) {
+            stopSelf()
+        }
+        super.onTaskRemoved(rootIntent)
     }
 
     private fun requestFocus(): Boolean {
@@ -194,17 +267,24 @@ class PlaybackService : Service() {
             PlaybackState.ACTION_STOP or PlaybackState.ACTION_SKIP_TO_NEXT or PlaybackState.ACTION_SKIP_TO_PREVIOUS or PlaybackState.ACTION_SEEK_TO)
             .setState(state, position, if (playing) speed else 0f, SystemClock.elapsedRealtime()).build())
         if (playing || loading) {
-            if (!wakeLock.isHeld) wakeLock.acquire(10 * 60 * 1000L)
+            refreshWakeLock()
         } else {
-            if (wakeLock.isHeld) wakeLock.release()
+            releaseWakeLock()
             if (!interrupted) abandonFocus()
             if (foreground && !interrupted) { stopForeground(STOP_FOREGROUND_DETACH); foreground = false }
         }
         (getSystemService(NOTIFICATION_SERVICE) as NotificationManager).notify(notificationId, notification())
     }
 
-    private fun action(name: String): PendingIntent = PendingIntent.getService(this, name.hashCode(),
-        Intent(this, PlaybackService::class.java).setAction(name), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+    private fun action(name: String): PendingIntent {
+        val intent = Intent(this, PlaybackService::class.java).setAction(name)
+        val flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        return if (Build.VERSION.SDK_INT >= 26) {
+            PendingIntent.getForegroundService(this, name.hashCode(), intent, flags)
+        } else {
+            PendingIntent.getService(this, name.hashCode(), intent, flags)
+        }
+    }
 
     private fun notification(): Notification {
         val data = PlaybackRuntime.snapshot
@@ -230,7 +310,7 @@ class PlaybackService : Service() {
         PlaybackRuntime.pending.toList().forEach { it.success(false) }
         PlaybackRuntime.pending.clear()
         abandonFocus()
-        if (wakeLock.isHeld) wakeLock.release()
+        releaseWakeLock()
         unregisterReceiver(noisy)
         session.isActive = false
         session.release()

@@ -11,27 +11,55 @@ import '../../models/local_audio.dart';
 /// 使用 SQLite 存储本地音乐歌单的元数据
 class LocalMusicDatabase {
   static final LocalMusicDatabase instance = LocalMusicDatabase._init();
-  static Database? _database;
+  static const schemaVersion = 2;
 
-  LocalMusicDatabase._init();
+  Database? _database;
+  Future<Database>? _opening;
+  final String? _path;
+  final DatabaseFactory? _factory;
 
-  Future<Database> get database async {
-    if (_database != null) return _database!;
-    _database = await _initDB('local_music.db');
-    return _database!;
+  LocalMusicDatabase._init() : _path = null, _factory = null;
+
+  /// 使用独立路径与工厂，供隔离测试使用，不接触用户数据库。
+  LocalMusicDatabase.forTesting({
+    required String path,
+    required DatabaseFactory factory,
+  }) : _path = path,
+       _factory = factory;
+
+  Future<Database> get database {
+    if (_database != null) return Future.value(_database!);
+    return _opening ??= _open();
+  }
+
+  Future<Database> _open() async {
+    try {
+      return _database = await _initDB('local_music.db');
+    } finally {
+      _opening = null;
+    }
   }
 
   Future<Database> _initDB(String filePath) async {
-    final dbPath = await getDatabasesPath();
-    final path = join(dbPath, filePath);
+    final factory = _factory ?? databaseFactory;
+    final path = _path ?? join(await factory.getDatabasesPath(), filePath);
 
     AppLogger.info('LocalMusicDatabase', '数据库路径: $path');
 
-    return await openDatabase(
+    final db = await factory.openDatabase(
       path,
-      version: 1,
-      onCreate: _createDB,
+      options: OpenDatabaseOptions(
+        version: schemaVersion,
+        onCreate: _createDB,
+        onUpgrade: _onUpgrade,
+      ),
     );
+
+    await db.rawQuery('PRAGMA journal_mode=WAL');
+    await db.rawQuery('PRAGMA synchronous=NORMAL');
+    await db.rawQuery('PRAGMA cache_size=-8000');
+
+    return db;
   }
 
   Future _createDB(Database db, int version) async {
@@ -47,6 +75,7 @@ class LocalMusicDatabase {
         file_path $textType UNIQUE,
         title $textType,
         artist $textType,
+        album_title $textNullableType,
         duration $intType,
         album_art $blobType,
         url $textNullableType,
@@ -66,14 +95,28 @@ class LocalMusicDatabase {
     AppLogger.info('LocalMusicDatabase', '数据库表创建完成');
   }
 
+  Future<void> _onUpgrade(Database db, int oldVersion, int newVersion) async {
+    AppLogger.info('LocalMusicDatabase', '数据库升级: $oldVersion -> $newVersion');
+    if (oldVersion < 2) {
+      final columns = (await db.rawQuery(
+        'PRAGMA table_info(local_music)',
+      )).map((c) => c['name']).toSet();
+      if (!columns.contains('album_title')) {
+        await db.execute('ALTER TABLE local_music ADD COLUMN album_title TEXT');
+        AppLogger.info('LocalMusicDatabase', '添加 album_title 字段成功');
+      }
+    }
+  }
+
   /// 插入音乐项
   Future<int> insertItem(LocalAudio audio) async {
     final db = await database;
-    
+
     final data = {
       'file_path': audio.filePath,
       'title': audio.title,
       'artist': audio.artist,
+      'album_title': audio.albumTitle,
       'duration': audio.duration,
       'album_art': audio.albumArt,
       'url': audio.url,
@@ -98,7 +141,7 @@ class LocalMusicDatabase {
       'local_music',
       orderBy: 'added_at DESC',
     );
-    
+
     return maps.map((m) => _mapToLocalAudio(m)).toList();
   }
 
@@ -110,7 +153,7 @@ class LocalMusicDatabase {
       where: 'id = ?',
       whereArgs: [id],
     );
-    
+
     if (maps.isNotEmpty) {
       return _mapToLocalAudio(maps.first);
     }
@@ -122,6 +165,7 @@ class LocalMusicDatabase {
     final db = await database;
     final maps = await db.query(
       'local_music',
+      columns: ['1'],
       where: 'file_path = ?',
       whereArgs: [filePath],
       limit: 1,
@@ -160,7 +204,7 @@ class LocalMusicDatabase {
       whereArgs: [1],
       orderBy: 'added_at DESC',
     );
-    
+
     return maps.map((m) => _mapToLocalAudio(m)).toList();
   }
 
@@ -173,7 +217,7 @@ class LocalMusicDatabase {
       whereArgs: ['%$keyword%', '%$keyword%'],
       orderBy: 'added_at DESC',
     );
-    
+
     return maps.map((m) => _mapToLocalAudio(m)).toList();
   }
 
@@ -184,10 +228,10 @@ class LocalMusicDatabase {
     return Sqflite.firstIntValue(result) ?? 0;
   }
 
-  /// 关闭数据库
+  /// 关闭数据库（不会主动打开尚未初始化的数据库）
   Future<void> close() async {
-    final db = await database;
-    await db.close();
+    final db = _database ?? await _opening;
+    await db?.close();
     _database = null;
   }
 
@@ -208,6 +252,7 @@ class LocalMusicDatabase {
       filePath: map['file_path'] ?? '',
       title: map['title'] ?? '未知标题',
       artist: map['artist'] ?? '未知艺术家',
+      albumTitle: map['album_title'] as String?,
       duration: map['duration'] ?? 0,
       albumArt: albumArtData,
       url: map['url'],

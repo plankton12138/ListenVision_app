@@ -41,7 +41,7 @@ final class ScanViewModelProvider
   }
 }
 
-String _$scanViewModelHash() => r'c5f09e28b9b76238ef8010d8d92cc5449dbf67c4';
+String _$scanViewModelHash() => r'6f1ce12d3d04f87759061abdfba97c3c3d1ef2a3';
 
 abstract class _$ScanViewModel extends $Notifier<ScanState> {
   ScanState build();

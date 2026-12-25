@@ -25,7 +25,10 @@ class SnackbarHelper {
     state.showSnackBar(
       SnackBar(
         duration: Duration(milliseconds: duration),
-        content: Text(message),
+        content: Text(
+          message,
+          style: const TextStyle(color: Colors.white),
+        ),
         backgroundColor: color.withAlpha(_alpha),
         behavior: SnackBarBehavior.floating,
       ),
@@ -49,7 +52,10 @@ class SnackbarHelper {
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
         duration: Duration(milliseconds: duration),
-        content: Text(message),
+        content: Text(
+          message,
+          style: const TextStyle(color: Colors.white),
+        ),
         backgroundColor: color.withAlpha(_alpha),
         behavior: behavior ?? SnackBarBehavior.floating,
       ),

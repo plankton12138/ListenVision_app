@@ -3,6 +3,7 @@ import 'package:riverpod_annotation/riverpod_annotation.dart';
 
 import '../../../core/utils/app_logger.dart';
 import '../../../core/storage/shared_storage_service.dart';
+import '../../../data/repositories/repository_providers.dart';
 
 part 'theme_viewmodel.g.dart';
 
@@ -19,12 +20,21 @@ enum AppThemeMode {
 @Riverpod(keepAlive: true)
 class ThemeViewModel extends _$ThemeViewModel {
   static const _themeKey = 'app_theme_mode';
-  late final SharedStorageService _storage;
+  late SharedStorageService _storage;
 
   @override
   AppThemeMode build() {
-    _storage = ref.watch(themeStorageServiceProvider);
-    _loadThemePreference();
+    _storage = ref.watch(sharedStorageServiceProvider);
+    try {
+      final savedMode = _storage.getString(_themeKey);
+      if (savedMode != null) {
+        final mode = AppThemeMode.values.byName(savedMode);
+        AppLogger.info('ThemeViewModel', '主题加载: $savedMode');
+        return mode;
+      }
+    } catch (e) {
+      AppLogger.error('ThemeViewModel', '加载主题失败: $e');
+    }
     return AppThemeMode.light;
   }
 
@@ -53,19 +63,6 @@ class ThemeViewModel extends _$ThemeViewModel {
     _saveThemePreference();
   }
 
-  /// 从本地存储加载主题偏好
-  Future<void> _loadThemePreference() async {
-    try {
-      final savedMode = _storage.getString(_themeKey);
-      if (savedMode != null) {
-        state = AppThemeMode.values.byName(savedMode);
-        AppLogger.info('ThemeViewModel', '主题加载: $savedMode');
-      }
-    } catch (e) {
-      AppLogger.error('ThemeViewModel', '加载主题失败: $e');
-    }
-  }
-
   /// 保存主题偏好到本地存储
   Future<void> _saveThemePreference() async {
     try {
@@ -75,12 +72,6 @@ class ThemeViewModel extends _$ThemeViewModel {
       AppLogger.error('ThemeViewModel', '保存主题失败: $e');
     }
   }
-}
-
-/// Provider 定义
-@riverpod
-SharedStorageService themeStorageService(Ref ref) {
-  return SharedStorageService.instance;
 }
 
 /// 将 AppThemeMode 转换为 Flutter 的 ThemeMode

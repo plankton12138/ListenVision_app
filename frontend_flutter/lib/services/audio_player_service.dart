@@ -55,13 +55,7 @@ enum AudioPlayerErrorType {
 AudioPlayerErrorType classifyError(dynamic error) {
   final errorString = error.toString().toLowerCase();
 
-  if (errorString.contains('windowsaudioerror') ||
-      errorString.contains('platformerror') ||
-      errorString.contains('platform') ||
-      errorString.contains('media_kit') ||
-      errorString.contains('mpv')) {
-    return AudioPlayerErrorType.platformError;
-  }
+  // 先检查更具体的网络/文件/格式错误，避免被通用 mpv/media_kit 前缀吞掉
   if (errorString.contains('network') ||
       errorString.contains('socket') ||
       errorString.contains('timeout') ||
@@ -81,6 +75,13 @@ AudioPlayerErrorType classifyError(dynamic error) {
       errorString.contains('invalid audio') ||
       errorString.contains('no audio')) {
     return AudioPlayerErrorType.formatNotSupported;
+  }
+  if (errorString.contains('windowsaudioerror') ||
+      errorString.contains('platformerror') ||
+      errorString.contains('platform') ||
+      errorString.contains('media_kit') ||
+      errorString.contains('mpv')) {
+    return AudioPlayerErrorType.platformError;
   }
   if (errorString.contains('source') ||
       errorString.contains('load failed') ||
@@ -141,6 +142,13 @@ class AudioPlayerService {
   /// 是否已播放完成
   bool _isCompleted = false;
 
+  /// 统一播放状态流控制器，避免 stop/complete 时状态竞态
+  final StreamController<AudioPlaybackState> _playbackStateController =
+      StreamController<AudioPlaybackState>.broadcast();
+
+  /// 上一次对外发出的播放状态（用于去重）
+  AudioPlaybackState? _lastEmittedState;
+
   // ==================== 构造函数 ====================
 
   AudioPlayerService({Player? player}) : _player = player ?? Player() {
@@ -165,9 +173,45 @@ class AudioPlayerService {
     _subscriptions.add(
       _player.stream.completed.listen((completed) {
         _isCompleted = completed;
+        if (completed) {
+          _emitPlaybackState(AudioPlaybackState.completed);
+        }
+      }),
+    );
+    _subscriptions.add(
+      _player.stream.playing.listen((playing) {
+        _emitPlaybackState(_computePlaybackState(playing));
+      }),
+    );
+    _subscriptions.add(
+      _player.stream.error.listen((error) {
+        AppLogger.error('AudioPlayerService', '底层播放器错误: $error');
       }),
     );
   }
+
+  AudioPlaybackState _computePlaybackState(bool playing) {
+    if (playing) return AudioPlaybackState.playing;
+    if (_isCompleted) return AudioPlaybackState.completed;
+    if (_currentSourceUrl == null) return AudioPlaybackState.idle;
+    return AudioPlaybackState.paused;
+  }
+
+  void _emitPlaybackState(AudioPlaybackState next) {
+    if (_disposed || _playbackStateController.isClosed) return;
+    if (_lastEmittedState == next) return;
+    _lastEmittedState = next;
+    _playbackStateController.add(next);
+  }
+
+  void _resetCachedTiming() {
+    _currentPosition = Duration.zero;
+    _currentDuration = null;
+    _isCompleted = false;
+    _lastEmittedState = null;
+  }
+
+  String _redactUrl(String url) => Uri.tryParse(url)?.host ?? 'audio';
 
   // ==================== 公共属性 ====================
 
@@ -238,9 +282,15 @@ class AudioPlayerService {
   Future<void> stop() async {
     if (_disposed) return;
     AppLogger.debug('AudioPlayerService', 'stop()');
-    await _player.stop();
+    // 在调用底层 stop() 之前先清除当前源与时间缓存，
+    // 防止 playing=false 事件先于 _currentSourceUrl 置空而错误映射为 paused。
     _currentSourceUrl = null;
+    _currentPosition = Duration.zero;
+    _currentDuration = null;
     _isCompleted = false;
+    await _player.stop();
+    if (_disposed) return;
+    _emitPlaybackState(AudioPlaybackState.idle);
   }
 
   /// 切换播放/暂停
@@ -266,9 +316,9 @@ class AudioPlayerService {
   Future<void> setSource(String filePath) async {
     if (_disposed) return;
     AppLogger.info('AudioPlayerService', '设置本地音频源: $filePath');
-    _currentPosition = Duration.zero;
-    _currentDuration = null;
+    _resetCachedTiming();
     await _player.open(Media(filePath), play: false);
+    if (_disposed) return;
     _currentSourceUrl = filePath;
     _isCompleted = false;
   }
@@ -288,14 +338,14 @@ class AudioPlayerService {
     }
     AppLogger.info(
       'AudioPlayerService',
-      '设置在线音频源: ${Uri.tryParse(url)?.host ?? 'audio'}',
+      '设置在线音频源: ${_redactUrl(url)}',
     );
     final media = httpHeaders != null && httpHeaders.isNotEmpty
         ? Media(url, httpHeaders: httpHeaders)
         : Media(url);
-    _currentPosition = Duration.zero;
-    _currentDuration = null;
+    _resetCachedTiming();
     await _player.open(media, play: false);
+    if (_disposed) return;
     _currentSourceUrl = url;
     _isCompleted = false;
   }
@@ -306,7 +356,9 @@ class AudioPlayerService {
   Future<void> playFile(String filePath) async {
     if (_disposed) return;
     AppLogger.info('AudioPlayerService', '播放本地文件: $filePath');
+    _resetCachedTiming();
     await _player.open(Media(filePath));
+    if (_disposed) return;
     _currentSourceUrl = filePath;
     _isCompleted = false;
   }
@@ -329,25 +381,30 @@ class AudioPlayerService {
 
     int attempt = 0;
     while (attempt <= maxRetries) {
+      if (_disposed) return;
       try {
         AppLogger.info(
           'AudioPlayerService',
-          '播放在线URL (尝试 ${attempt + 1}): ${Uri.tryParse(url)?.host ?? 'audio'}',
+          '播放在线URL (尝试 ${attempt + 1}): ${_redactUrl(url)}',
         );
         final media = httpHeaders != null && httpHeaders.isNotEmpty
             ? Media(url, httpHeaders: httpHeaders)
             : Media(url);
+        _resetCachedTiming();
         await _player.open(media);
+        if (_disposed) return;
         _currentSourceUrl = url;
         _isCompleted = false;
         return;
       } catch (e) {
         attempt++;
+        if (_disposed) return;
         if (attempt > maxRetries) {
           AppLogger.error('AudioPlayerService', '播放失败，已重试 $maxRetries 次: $e');
           rethrow;
         }
         await Future.delayed(Duration(milliseconds: 500 * attempt));
+        if (_disposed) return;
         AppLogger.warn(
           'AudioPlayerService',
           '播放失败，准备重试 ($attempt/$maxRetries): $e',
@@ -369,7 +426,9 @@ class AudioPlayerService {
   Future<void> setSourceAndPlayFile(String filePath) async {
     if (_disposed) return;
     AppLogger.info('AudioPlayerService', '设置并播放本地文件: $filePath');
+    _resetCachedTiming();
     await _player.open(Media(filePath));
+    if (_disposed) return;
     _currentSourceUrl = filePath;
     _isCompleted = false;
   }
@@ -383,11 +442,20 @@ class AudioPlayerService {
     Map<String, String>? httpHeaders,
   }) async {
     if (_disposed) return;
-    AppLogger.info('AudioPlayerService', '设置并播放在线URL: $url');
+    if (url.isEmpty) {
+      AppLogger.warn('AudioPlayerService', 'setSourceAndPlayUrl() 失败：URL 为空');
+      throw Exception('在线音频 URL 为空，请刷新后重试');
+    }
+    AppLogger.info(
+      'AudioPlayerService',
+      '设置并播放在线URL: ${_redactUrl(url)}',
+    );
     final media = httpHeaders != null && httpHeaders.isNotEmpty
         ? Media(url, httpHeaders: httpHeaders)
         : Media(url);
+    _resetCachedTiming();
     await _player.open(media);
+    if (_disposed) return;
     _currentSourceUrl = url;
     _isCompleted = false;
   }
@@ -403,7 +471,9 @@ class AudioPlayerService {
     Map<String, String>? httpHeaders,
   }) async {
     if (_disposed) return;
-    AppLogger.info('AudioPlayerService', '准备音频源: $url (在线:$isOnline)');
+    final displayTarget = isOnline ? _redactUrl(url) : url;
+    AppLogger.info('AudioPlayerService', '准备音频源: $displayTarget (在线:$isOnline)');
+    _resetCachedTiming();
     if (isOnline) {
       final media = httpHeaders != null && httpHeaders.isNotEmpty
           ? Media(url, httpHeaders: httpHeaders)
@@ -412,6 +482,7 @@ class AudioPlayerService {
     } else {
       await _player.open(Media(url), play: false);
     }
+    if (_disposed) return;
     _currentSourceUrl = url;
     _isCompleted = false;
   }
@@ -427,13 +498,20 @@ class AudioPlayerService {
   Future<bool> waitUntilSeekable({
     Duration timeout = const Duration(seconds: 3),
   }) async {
-    final deadline = DateTime.now().add(timeout);
-    while (!_disposed) {
-      if (isReady) return true;
-      if (!DateTime.now().isBefore(deadline)) return false;
-      await Future.delayed(const Duration(milliseconds: 50));
+    if (_disposed || _currentSourceUrl == null) return false;
+    if (isReady) return true;
+    try {
+      final duration = await _player.stream.duration
+          .firstWhere((d) => d > Duration.zero)
+          .timeout(timeout);
+      if (_disposed || _currentSourceUrl == null) return false;
+      _currentDuration = duration;
+      return true;
+    } on TimeoutException {
+      return false;
+    } on StateError {
+      return false;
     }
-    return false;
   }
 
   // ==================== 播放设置 ====================
@@ -475,9 +553,13 @@ class AudioPlayerService {
   /// 释放音频资源（暂停并释放）
   Future<void> release() async {
     if (_disposed) return;
-    await _player.stop();
     _currentSourceUrl = null;
+    _currentPosition = Duration.zero;
+    _currentDuration = null;
     _isCompleted = false;
+    await _player.stop();
+    if (_disposed) return;
+    _emitPlaybackState(AudioPlaybackState.idle);
     AppLogger.debug('AudioPlayerService', '资源已释放');
   }
 
@@ -489,16 +571,14 @@ class AudioPlayerService {
   /// 时长变化流
   Stream<Duration?> get durationStream => _player.stream.duration;
 
+  /// 底层播放器错误流
+  Stream<String> get errorStream => _player.stream.error;
+
   /// 播放状态流（抽象类型，供 ViewModel 使用）
   ///
-  /// 将 media_kit Player 的 playing 状态转换为 AudioPlaybackState
+  /// 将 media_kit Player 的 playing/completed/stop 状态转换为 AudioPlaybackState
   Stream<AudioPlaybackState> get playbackStateStream =>
-      _player.stream.playing.map((playing) {
-        if (playing) return AudioPlaybackState.playing;
-        if (_isCompleted) return AudioPlaybackState.completed;
-        if (_currentSourceUrl == null) return AudioPlaybackState.idle;
-        return AudioPlaybackState.paused;
-      });
+      _playbackStateController.stream;
 
   /// 播放完成事件流
   Stream<void> get onPlayerComplete =>
@@ -518,6 +598,7 @@ class AudioPlayerService {
       sub.cancel();
     }
     _subscriptions.clear();
+    _playbackStateController.close();
 
     _player.dispose();
 

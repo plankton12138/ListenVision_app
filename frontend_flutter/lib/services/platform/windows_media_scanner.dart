@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
 
@@ -23,6 +24,13 @@ class WindowsMediaScanner implements MediaScannerPlatform {
 
   @override
   Future<bool> requestPermission() async => true;
+
+  String _normalizePathKey(String filePath) {
+    final normalized = p.normalize(filePath);
+    return Platform.isWindows
+        ? normalized.replaceAll('/', '\\').toLowerCase()
+        : normalized;
+  }
 
   @override
   Future<ScanResult> scanDeviceAudio({
@@ -58,8 +66,18 @@ class WindowsMediaScanner implements MediaScannerPlatform {
 
     AppLogger.info('WindowsMediaScanner', '找到 ${audioFiles.length} 个音频文件');
 
+    // 预加载已有路径集合，避免 N+1 数据库查询
+    final existingPaths = <String>{};
+    if (skipExisting) {
+      final existingAudios = await _repository.getAllLocalMusic();
+      for (final audio in existingAudios) {
+        existingPaths.add(_normalizePathKey(audio.filePath));
+      }
+    }
+
     final addedAudios = <LocalAudio>[];
     int skippedCount = 0;
+    int filteredCount = 0;
 
     for (int i = 0; i < audioFiles.length; i++) {
       if (cancelToken?.isCancelled ?? false) {
@@ -71,17 +89,21 @@ class WindowsMediaScanner implements MediaScannerPlatform {
       final fileName = p.basename(filePath);
       onProgress?.call(i + 1, audioFiles.length, fileName);
 
-      if (skipExisting) {
-        final exists = await _repository.isFileImported(filePath);
-        if (exists) {
-          skippedCount++;
-          continue;
-        }
+      final pathKey = _normalizePathKey(filePath);
+      if (skipExisting && existingPaths.contains(pathKey)) {
+        skippedCount++;
+        continue;
       }
 
       try {
         final localAudio = await _processAudioFile(filePath);
+        if (minDurationSeconds > 0 &&
+            localAudio.duration < minDurationSeconds) {
+          filteredCount++;
+          continue;
+        }
         await _repository.addLocalMusic(localAudio);
+        existingPaths.add(pathKey);
         addedAudios.add(localAudio);
         AppLogger.debug('WindowsMediaScanner', '添加: ${localAudio.title}');
       } catch (e) {
@@ -93,13 +115,13 @@ class WindowsMediaScanner implements MediaScannerPlatform {
     final result = ScanResult(
       addedCount: addedAudios.length,
       skippedCount: skippedCount,
-      filteredCount: 0,
+      filteredCount: filteredCount,
       addedAudios: addedAudios,
     );
 
     AppLogger.info(
       'WindowsMediaScanner',
-      '扫描完成: 新增 ${result.addedCount}, 跳过 ${result.skippedCount}',
+      '扫描完成: 新增 ${result.addedCount}, 跳过 ${result.skippedCount}, 过滤 ${result.filteredCount}',
     );
 
     return result;
@@ -108,22 +130,37 @@ class WindowsMediaScanner implements MediaScannerPlatform {
   Future<List<String>> _getDefaultScanDirectories() async {
     final directories = <String>[];
 
-    final userProfile = Platform.environment['USERPROFILE'];
-    if (userProfile != null) {
-      final downloadsDir = p.join(userProfile, 'Downloads', 'ListenVision');
-      final musicDir = p.join(userProfile, 'Music');
+    if (Platform.isWindows) {
+      final userProfile = Platform.environment['USERPROFILE'];
+      if (userProfile != null && userProfile.isNotEmpty) {
+        final downloadsDir = p.join(userProfile, 'Downloads', 'ListenVision');
+        final musicDir = p.join(userProfile, 'Music');
 
-      if (await Directory(downloadsDir).exists()) {
-        directories.add(downloadsDir);
+        if (await Directory(downloadsDir).exists()) {
+          directories.add(downloadsDir);
+        }
+        if (await Directory(musicDir).exists()) {
+          directories.add(musicDir);
+        }
       }
-      if (await Directory(musicDir).exists()) {
-        directories.add(musicDir);
-      }
-    }
 
-    final dMusic = p.join('D:', 'Music');
-    if (await Directory(dMusic).exists()) {
-      directories.add(dMusic);
+      const dMusic = r'D:\Music';
+      if (await Directory(dMusic).exists()) {
+        directories.add(dMusic);
+      }
+    } else {
+      final home = Platform.environment['HOME'];
+      if (home != null && home.isNotEmpty) {
+        final downloadsDir = p.join(home, 'Downloads', 'ListenVision');
+        final musicDir = p.join(home, 'Music');
+
+        if (await Directory(downloadsDir).exists()) {
+          directories.add(downloadsDir);
+        }
+        if (await Directory(musicDir).exists()) {
+          directories.add(musicDir);
+        }
+      }
     }
 
     return directories;
@@ -134,25 +171,41 @@ class WindowsMediaScanner implements MediaScannerPlatform {
     ScanCancelToken? cancelToken,
   ) async {
     final audioFiles = <String>[];
+    final pendingDirs = <Directory>[
+      for (final dirPath in directories) Directory(dirPath),
+    ];
+    final visitedDirs = <String>{};
 
-    for (final dirPath in directories) {
+    while (pendingDirs.isNotEmpty) {
       if (cancelToken?.isCancelled ?? false) break;
 
-      final dir = Directory(dirPath);
-      if (!await dir.exists()) continue;
+      final dir = pendingDirs.removeLast();
+      final dirKey = _normalizePathKey(dir.path);
+      if (!visitedDirs.add(dirKey)) continue;
 
       try {
-        await for (final entity in dir.list(recursive: true, followLinks: false)) {
-          if (cancelToken?.isCancelled ?? false) break;
-          if (entity is! File) continue;
+        if (!await dir.exists()) continue;
 
-          final extension = p.extension(entity.path).toLowerCase();
-          if (_supportedExtensions.contains(extension)) {
-            audioFiles.add(entity.path);
+        await for (final entity in dir.list(
+          recursive: false,
+          followLinks: false,
+        )) {
+          if (cancelToken?.isCancelled ?? false) break;
+          if (entity is Directory) {
+            pendingDirs.add(entity);
+          } else if (entity is File) {
+            final extension = p.extension(entity.path).toLowerCase();
+            if (_supportedExtensions.contains(extension)) {
+              audioFiles.add(entity.path);
+            }
           }
         }
+      } on PathAccessException catch (e) {
+        AppLogger.warn('WindowsMediaScanner', '无权限访问目录，跳过: ${dir.path} - $e');
+      } on FileSystemException catch (e) {
+        AppLogger.warn('WindowsMediaScanner', '扫描目录失败，跳过: ${dir.path} - $e');
       } catch (e) {
-        AppLogger.warn('WindowsMediaScanner', '扫描目录失败: $dirPath - $e');
+        AppLogger.warn('WindowsMediaScanner', '扫描目录异常，跳过: ${dir.path} - $e');
       }
     }
 
@@ -167,29 +220,51 @@ class WindowsMediaScanner implements MediaScannerPlatform {
 
     // 1. 尝试从 audio_metadata_reader 读取元数据
     try {
-      final result = _metadataHelper.readMetadata(filePath: filePath, fetchCover: true);
+      final result = await _metadataHelper.readMetadataAsync(
+        filePath: filePath,
+        fetchCover: true,
+      );
       title = result.title;
       artist = result.artist.isNotEmpty ? result.artist : '未知艺术家';
       albumArt = result.cover;
       durationSec = result.duration ?? 0;
-      AppLogger.debug('WindowsMediaScanner', '元数据读取: $filePath, durationSec: $durationSec');
+      AppLogger.debug(
+        'WindowsMediaScanner',
+        '元数据读取: $filePath, durationSec: $durationSec',
+      );
     } catch (e) {
       AppLogger.warn('WindowsMediaScanner', '读取元数据失败: $filePath - $e');
     }
 
-    // 2. 后备方案：如果时长为 0，使用 media_kit 获取
+    // 2. 后备方案：仅在元数据未能解析出时长时使用 media_kit，并始终在 finally 中释放 Player
     if (durationSec == 0) {
+      Player? player;
       try {
-        final player = Player();
+        player = Player();
         await player.open(Media(filePath), play: false);
-        final duration = player.state.duration;
-        await player.dispose();
+        var duration = player.state.duration;
+        if (duration <= Duration.zero) {
+          try {
+            duration = await player.stream.duration
+                .firstWhere((d) => d > Duration.zero)
+                .timeout(const Duration(seconds: 2));
+          } on TimeoutException {
+            duration = player.state.duration;
+          } on StateError {
+            duration = player.state.duration;
+          }
+        }
         if (duration.inSeconds > 0) {
           durationSec = duration.inSeconds;
-          AppLogger.debug('WindowsMediaScanner', '从 media_kit 获取时长: ${durationSec}s');
+          AppLogger.debug(
+            'WindowsMediaScanner',
+            '从 media_kit 获取时长: ${durationSec}s',
+          );
         }
       } catch (e) {
         AppLogger.warn('WindowsMediaScanner', 'media_kit 获取时长失败: $filePath - $e');
+      } finally {
+        await player?.dispose();
       }
     }
 

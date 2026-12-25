@@ -90,6 +90,7 @@ ThemeData lightMode = ThemeData(
   // SnackBar 主题 — 半透明背景
   snackBarTheme: SnackBarThemeData(
     backgroundColor: Colors.grey[850]!.withAlpha(200),
+    contentTextStyle: const TextStyle(color: Colors.white),
     behavior: SnackBarBehavior.floating,
   ),
 

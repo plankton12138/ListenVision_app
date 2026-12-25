@@ -5,13 +5,21 @@ import 'package:listenvision/presentation/providers.dart';
 /// 音量滑块组件
 ///
 /// 允许用户调节播放音量（0.0 - 1.0，即 0% - 100%）
-class VolumeSlider extends ConsumerWidget {
+class VolumeSlider extends ConsumerStatefulWidget {
   const VolumeSlider({super.key});
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  ConsumerState<VolumeSlider> createState() => _VolumeSliderState();
+}
+
+class _VolumeSliderState extends ConsumerState<VolumeSlider> {
+  double? _dragVolume;
+
+  @override
+  Widget build(BuildContext context) {
     final volume = ref.watch(playbackViewModelProvider.select((s) => s.volume));
-    final volumePercent = (volume * 100).toInt();
+    final displayVolume = (_dragVolume ?? volume).clamp(0.0, 1.0);
+    final volumePercent = (displayVolume * 100).round();
 
     return Row(
       mainAxisSize: MainAxisSize.min,
@@ -24,14 +32,23 @@ class VolumeSlider extends ConsumerWidget {
         SizedBox(
           width: 120,
           child: Slider(
-            value: volume,
+            value: displayVolume,
             min: 0.0,
             max: 1.0,
             divisions: 20,
             label: '$volumePercent%',
             activeColor: Theme.of(context).colorScheme.primary,
             onChanged: (value) {
-              ref.read(playbackViewModelProvider.notifier).setVolume(value);
+              setState(() {
+                _dragVolume = value.clamp(0.0, 1.0);
+              });
+            },
+            onChangeEnd: (value) {
+              final clamped = value.clamp(0.0, 1.0);
+              setState(() {
+                _dragVolume = null;
+              });
+              ref.read(playbackViewModelProvider.notifier).setVolume(clamped);
             },
           ),
         ),

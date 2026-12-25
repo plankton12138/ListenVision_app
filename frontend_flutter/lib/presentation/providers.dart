@@ -4,8 +4,7 @@
 library;
 
 // ==================== Repository 层（本地优先架构）====================
-export '../data/repositories/repository_providers.dart'
-    hide favoriteTracksProvider;
+export '../data/repositories/repository_providers.dart';
 
 // ==================== 服务层 ====================
 export '../../services/bilibili_api_service.dart'

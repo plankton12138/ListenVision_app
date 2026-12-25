@@ -66,9 +66,12 @@ class _QueueBottomSheetState extends ConsumerState<QueueBottomSheet>
             children: [
               // 顶部拖拽指示器区域（可点击关闭）
               GestureDetector(
+                key: const ValueKey('queue_drag_handle'),
                 onTap: () => Navigator.pop(context),
                 behavior: HitTestBehavior.opaque,
                 child: Container(
+                  width: double.infinity,
+                  alignment: Alignment.center,
                   padding: const EdgeInsets.symmetric(vertical: 12),
                   child: _buildDragIndicator(theme),
                 ),
@@ -96,16 +99,13 @@ class _QueueBottomSheetState extends ConsumerState<QueueBottomSheet>
 
   /// 构建拖拽指示器
   Widget _buildDragIndicator(ThemeData theme) {
-    return GestureDetector(
-      onTap: () => Navigator.pop(context),
-      child: Container(
-        margin: const EdgeInsets.symmetric(vertical: 12),
-        width: 40,
-        height: 4,
-        decoration: BoxDecoration(
-          color: theme.dividerColor,
-          borderRadius: BorderRadius.circular(2),
-        ),
+    return Container(
+      margin: const EdgeInsets.symmetric(vertical: 4),
+      width: 40,
+      height: 4,
+      decoration: BoxDecoration(
+        color: theme.dividerColor,
+        borderRadius: BorderRadius.circular(2),
       ),
     );
   }

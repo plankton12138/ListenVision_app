@@ -46,7 +46,7 @@ class DownloadStatusIndicator extends ConsumerWidget {
 
   Widget _buildFromTask(DownloadTask task) {
     final status = task.status;
-    final progress = (task.progressPercentage * 100).toInt();
+    final progress = task.progressPercentage.round().clamp(0, 100);
 
     switch (status) {
       case DownloadStatus.completed:

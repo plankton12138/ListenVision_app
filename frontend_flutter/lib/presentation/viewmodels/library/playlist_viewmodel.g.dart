@@ -43,7 +43,7 @@ final class PlaylistListNotifierProvider
 }
 
 String _$playlistListNotifierHash() =>
-    r'96703bc70f6b6fa654b139ba14c718df4b4da9ba';
+    r'd159aa3c458d7e0fe461d0906a569554e4d8a721';
 
 /// 歌单列表 Notifier
 ///
@@ -66,104 +66,3 @@ abstract class _$PlaylistListNotifier extends $AsyncNotifier<List<Playlist>> {
     element.handleCreate(ref, build);
   }
 }
-
-/// Provider定义
-
-@ProviderFor(playlistRepository)
-final playlistRepositoryProvider = PlaylistRepositoryProvider._();
-
-/// Provider定义
-
-final class PlaylistRepositoryProvider
-    extends
-        $FunctionalProvider<
-          PlaylistRepository,
-          PlaylistRepository,
-          PlaylistRepository
-        >
-    with $Provider<PlaylistRepository> {
-  /// Provider定义
-  PlaylistRepositoryProvider._()
-    : super(
-        from: null,
-        argument: null,
-        retry: null,
-        name: r'playlistRepositoryProvider',
-        isAutoDispose: true,
-        dependencies: null,
-        $allTransitiveDependencies: null,
-      );
-
-  @override
-  String debugGetCreateSourceHash() => _$playlistRepositoryHash();
-
-  @$internal
-  @override
-  $ProviderElement<PlaylistRepository> $createElement(
-    $ProviderPointer pointer,
-  ) => $ProviderElement(pointer);
-
-  @override
-  PlaylistRepository create(Ref ref) {
-    return playlistRepository(ref);
-  }
-
-  /// {@macro riverpod.override_with_value}
-  Override overrideWithValue(PlaylistRepository value) {
-    return $ProviderOverride(
-      origin: this,
-      providerOverride: $SyncValueProvider<PlaylistRepository>(value),
-    );
-  }
-}
-
-String _$playlistRepositoryHash() =>
-    r'0a26317aff8d4e4c62085bd2cc2f9bcaca55a160';
-
-@ProviderFor(sharedStorageService)
-final sharedStorageServiceProvider = SharedStorageServiceProvider._();
-
-final class SharedStorageServiceProvider
-    extends
-        $FunctionalProvider<
-          SharedStorageService,
-          SharedStorageService,
-          SharedStorageService
-        >
-    with $Provider<SharedStorageService> {
-  SharedStorageServiceProvider._()
-    : super(
-        from: null,
-        argument: null,
-        retry: null,
-        name: r'sharedStorageServiceProvider',
-        isAutoDispose: true,
-        dependencies: null,
-        $allTransitiveDependencies: null,
-      );
-
-  @override
-  String debugGetCreateSourceHash() => _$sharedStorageServiceHash();
-
-  @$internal
-  @override
-  $ProviderElement<SharedStorageService> $createElement(
-    $ProviderPointer pointer,
-  ) => $ProviderElement(pointer);
-
-  @override
-  SharedStorageService create(Ref ref) {
-    return sharedStorageService(ref);
-  }
-
-  /// {@macro riverpod.override_with_value}
-  Override overrideWithValue(SharedStorageService value) {
-    return $ProviderOverride(
-      origin: this,
-      providerOverride: $SyncValueProvider<SharedStorageService>(value),
-    );
-  }
-}
-
-String _$sharedStorageServiceHash() =>
-    r'df792e9db096eeedfe0f22cac72ea90a1712c709';

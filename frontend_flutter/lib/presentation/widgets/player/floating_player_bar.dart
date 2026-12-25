@@ -25,7 +25,7 @@ class FloatingPlayerBar extends ConsumerWidget {
     final hasContent = queueState.queue?.tracks.isNotEmpty ?? false;
     final location = GoRouterState.of(context).uri.toString();
     final isHomePage = location == '/';
-    final keyboardVisible = MediaQuery.of(context).viewInsets.bottom > 0;
+    final keyboardVisible = MediaQuery.viewInsetsOf(context).bottom > 0;
     final isVisible = hasContent && !isHomePage && !keyboardVisible;
 
     return AnimatedSlide(
@@ -60,7 +60,7 @@ class FloatingPlayerBar extends ConsumerWidget {
                 padding: EdgeInsets.only(
                   left: 12,
                   right: 4,
-                  bottom: MediaQuery.of(context).padding.bottom,
+                  bottom: MediaQuery.paddingOf(context).bottom,
                 ),
                 child: SizedBox(
                   height: 56,

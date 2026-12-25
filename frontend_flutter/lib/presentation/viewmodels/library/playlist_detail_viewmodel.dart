@@ -1,8 +1,9 @@
-import 'package:listenvision/core/utils/permission_helper.dart';
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:freezed_annotation/freezed_annotation.dart';
+import 'package:listenvision/core/utils/permission_helper.dart';
 import 'package:path/path.dart' as path;
 import 'package:path_provider/path_provider.dart';
 import 'package:riverpod_annotation/riverpod_annotation.dart';
@@ -21,8 +22,9 @@ import '../../../models/playlist.dart';
 import '../player/playback_viewmodel.dart';
 import '../player/queue_viewmodel.dart';
 import '../system/download_viewmodel.dart';
-import 'playlist_viewmodel.dart';
+import 'favorite_tracks_notifier.dart';
 import 'local_music_viewmodel.dart';
+import 'playlist_viewmodel.dart';
 
 part 'playlist_detail_viewmodel.freezed.dart';
 part 'playlist_detail_viewmodel.g.dart';
@@ -87,10 +89,13 @@ abstract class BatchOperationResult with _$BatchOperationResult {
 class PlaylistDetailViewModel extends _$PlaylistDetailViewModel {
   PlaylistRepository? _repository;
 
-  // Undo 删除相关字段
-  bool _undone = false;
-  PlaylistItem? _removedItem;
-  int _removedIndex = -1;
+  // Undo 删除相关字段（按 bvid 跟踪，支持并发删除与撤销）
+  final Map<
+    String,
+    ({Timer timer, PlaylistItem item, int index, Future<void> Function() commit})
+  >
+  _pendingRemovals = {};
+  final List<String> _pendingRemovalOrder = [];
 
   // 批量操作状态
   final _batchState = ValueNotifier<BatchOperationState>(
@@ -115,8 +120,21 @@ class PlaylistDetailViewModel extends _$PlaylistDetailViewModel {
   @override
   Future<PlaylistDetailState> build(String playlistId) async {
     _repository = ref.watch(playlistRepositoryProvider);
-    await _loadDetail(playlistId);
-    return state.valueOrNull ?? const PlaylistDetailState.initial();
+    ref.onDispose(() {
+      final pendingCommits = <Future<void> Function()>[];
+      for (final entry in _pendingRemovals.values) {
+        entry.timer.cancel();
+        pendingCommits.add(entry.commit);
+      }
+      _pendingRemovals.clear();
+      _pendingRemovalOrder.clear();
+      _batchState.dispose();
+      _expiredBvids.dispose();
+      for (final commit in pendingCommits) {
+        unawaited(Future.microtask(commit));
+      }
+    });
+    return await _fetchDetail(playlistId);
   }
 
   /// 计算已失效条目的 BVID 集合
@@ -144,10 +162,8 @@ class PlaylistDetailViewModel extends _$PlaylistDetailViewModel {
     }
   }
 
-  /// 加载歌单详情
-  Future<void> _loadDetail(String playlistId) async {
-    state = const AsyncLoading();
-
+  /// 拉取歌单详情（不直接修改 state，便于 build() 与 refresh() 共用）
+  Future<PlaylistDetailState> _fetchDetail(String playlistId) async {
     // favorites 系统歌单：优先使用本地 tracks.is_favorite 数据
     // 因为收藏是本地优先的，后端 playlist_items 表可能与本地不一致
     if (playlistId == Playlist.favorites.id) {
@@ -195,20 +211,16 @@ class PlaylistDetailViewModel extends _$PlaylistDetailViewModel {
           isOwner: false,
         );
 
-        if (!ref.mounted) return;
-        state = AsyncData(newState);
         await _computeExpiredBvids(items);
         AppLogger.info('PlaylistDetailViewModel', '加载我喜欢成功: ${items.length}首');
-        return;
+        return newState;
       } catch (e) {
         AppLogger.error('PlaylistDetailViewModel', '加载我喜欢失败: $e');
-        if (!ref.mounted) return;
-        state = AsyncData(PlaylistDetailState.error(message: e.toString()));
-        return;
+        return PlaylistDetailState.error(message: e.toString());
       }
     }
 
-    // 其他歌单：从 API 获取
+    // 其他歌单：从本地数据库获取
     try {
       AppLogger.info('PlaylistDetailViewModel', '加载歌单详情: $playlistId');
 
@@ -225,36 +237,32 @@ class PlaylistDetailViewModel extends _$PlaylistDetailViewModel {
         isOwner: isOwner,
       );
 
-      if (!ref.mounted) return;
-      state = AsyncData(newState);
       await _computeExpiredBvids(items);
 
       AppLogger.info('PlaylistDetailViewModel', '加载歌单详情成功: ${items.length}首');
+      return newState;
     } catch (e) {
       AppLogger.error('PlaylistDetailViewModel', '加载歌单详情失败: $e');
-      if (!ref.mounted) return;
-      state = AsyncData(PlaylistDetailState.error(message: e.toString()));
+      return PlaylistDetailState.error(message: e.toString());
     }
   }
 
   /// 刷新详情
   Future<void> refresh() async {
-    final playlistId = state.valueOrNull?.maybeWhen(
-      loaded: (playlist, _, _) => playlist.id,
-      orElse: () => null,
-    );
-    if (playlistId != null) {
-      await _loadDetail(playlistId);
-    }
+    if (!ref.mounted) return;
+    state = const AsyncLoading();
+    final result = await _fetchDetail(playlistId);
+    if (!ref.mounted) return;
+    state = AsyncData(result);
   }
 
   /// 移除歌单项（延迟 3 秒持久化，支持撤销）
   Future<bool> removeItem(String bvid) async {
-    final playlistId = state.valueOrNull?.maybeWhen(
+    final currentPlaylistId = state.valueOrNull?.maybeWhen(
       loaded: (playlist, _, _) => playlist.id,
       orElse: () => null,
     );
-    if (playlistId == null) return false;
+    if (currentPlaylistId == null) return false;
 
     try {
       AppLogger.info('PlaylistDetailViewModel', '移除歌单项: $bvid');
@@ -266,6 +274,10 @@ class PlaylistDetailViewModel extends _$PlaylistDetailViewModel {
       if (index == -1) return false;
 
       final removedItem = currentState.items[index];
+
+      // 取消同 bvid 旧的延迟任务（如有）
+      _pendingRemovals.remove(bvid)?.timer.cancel();
+      _pendingRemovalOrder.remove(bvid);
 
       // 乐观更新：立即从本地列表移除
       final updatedItems = currentState.items
@@ -280,23 +292,56 @@ class PlaylistDetailViewModel extends _$PlaylistDetailViewModel {
         currentState.copyWith(playlist: updatedPlaylist, items: updatedItems),
       );
 
-      _undone = false;
-      _removedItem = removedItem;
-      _removedIndex = index;
+      final isFavorites = currentPlaylistId == Playlist.favorites.id;
+      final repo = _repository;
+      final trackDao = isFavorites ? ref.read(trackDaoProvider) : null;
+      final trackRepo = isFavorites ? ref.read(trackRepositoryProvider) : null;
+      final favoriteNotifier = isFavorites
+          ? ref.read(favoriteTracksProvider.notifier)
+          : null;
+
+      Future<void> commit() async {
+        try {
+          if (isFavorites) {
+            if (favoriteNotifier != null && favoriteNotifier.ref.mounted) {
+              await favoriteNotifier.setFavorite(bvid, false);
+            } else if (trackDao != null && trackRepo != null) {
+              final track = await trackDao.getBySourceId(bvid);
+              if (track != null) {
+                await trackRepo.toggleFavorite(track.id, false);
+              }
+            }
+            AppLogger.info('PlaylistDetailViewModel', '已从我喜欢移除曲目：$bvid');
+          } else if (repo != null) {
+            await repo.removePlaylistItem(
+              playlistId: currentPlaylistId,
+              bvid: bvid,
+            );
+            if (ref.mounted) {
+              ref.invalidate(playlistListProvider);
+            }
+            AppLogger.info('PlaylistDetailViewModel', '已持久化删除歌单项：$bvid');
+          }
+        } catch (e) {
+          AppLogger.error('PlaylistDetailViewModel', '持久化移除歌单项失败: $bvid, $e');
+        }
+      }
 
       AppLogger.info('PlaylistDetailViewModel', '标记删除歌单项（3s后持久化）：$bvid');
 
-      // 延迟 3 秒持久化
-      await Future.delayed(const Duration(seconds: 3));
-      if (!_undone) {
-        await _repository!.removePlaylistItem(
-          playlistId: playlistId,
-          bvid: bvid,
-        );
-        AppLogger.info('PlaylistDetailViewModel', '已持久化删除歌单项：$bvid');
-      }
-      _removedItem = null;
-      _removedIndex = -1;
+      final timer = Timer(const Duration(seconds: 3), () async {
+        _pendingRemovals.remove(bvid);
+        _pendingRemovalOrder.remove(bvid);
+        await commit();
+      });
+
+      _pendingRemovals[bvid] = (
+        timer: timer,
+        item: removedItem,
+        index: index,
+        commit: commit,
+      );
+      _pendingRemovalOrder.add(bvid);
 
       return true;
     } catch (e) {
@@ -306,20 +351,24 @@ class PlaylistDetailViewModel extends _$PlaylistDetailViewModel {
   }
 
   /// 撤销最近一次删除（歌单项）
-  void undoRemove() {
-    if (_removedItem == null) return;
-    _undone = true;
+  void undoRemove([String? bvid]) {
+    final targetBvid =
+        bvid ??
+        (_pendingRemovalOrder.isNotEmpty ? _pendingRemovalOrder.last : null);
+    if (targetBvid == null) return;
+
+    final pending = _pendingRemovals.remove(targetBvid);
+    _pendingRemovalOrder.remove(targetBvid);
+    if (pending == null) return;
+
+    pending.timer.cancel();
 
     final currentState = state.valueOrNull;
-    if (currentState is! PlaylistDetailStateLoaded) {
-      _removedItem = null;
-      _removedIndex = -1;
-      return;
-    }
+    if (currentState is! PlaylistDetailStateLoaded) return;
 
     final updatedItems = List<PlaylistItem>.from(currentState.items);
-    final insertIndex = _removedIndex.clamp(0, updatedItems.length);
-    updatedItems.insert(insertIndex, _removedItem!);
+    final insertIndex = pending.index.clamp(0, updatedItems.length);
+    updatedItems.insert(insertIndex, pending.item);
 
     // 修复 position
     for (var i = 0; i < updatedItems.length; i++) {
@@ -335,9 +384,7 @@ class PlaylistDetailViewModel extends _$PlaylistDetailViewModel {
       currentState.copyWith(playlist: updatedPlaylist, items: updatedItems),
     );
 
-    _removedItem = null;
-    _removedIndex = -1;
-    AppLogger.info('PlaylistDetailViewModel', '已撤销删除歌单项');
+    AppLogger.info('PlaylistDetailViewModel', '已撤销删除歌单项: $targetBvid');
   }
 
   /// 播放全部
@@ -460,8 +507,9 @@ class PlaylistDetailViewModel extends _$PlaylistDetailViewModel {
       // 获取本地音乐列表（用于匹配本地路径）
       final localMusicState = ref.read(localMusicViewModelProvider);
 
-      // 构建完整队列（包含所有歌曲）
+      // 构建完整队列（包含所有歌曲），同时追踪目标曲目在过滤后队列中的索引
       final queueItems = <PlayableAudio>[];
+      int targetIndex = -1;
       for (int i = 0; i < items.length; i++) {
         final item = items[i];
         final itemBvid = item.bvid;
@@ -489,6 +537,9 @@ class PlaylistDetailViewModel extends _$PlaylistDetailViewModel {
           );
 
           if (localAudio != null) {
+            if (i == startIndex) {
+              targetIndex = queueItems.length;
+            }
             queueItems.add(LocalPlayable.fromAudio(localAudio));
           }
           continue;
@@ -503,28 +554,36 @@ class PlaylistDetailViewModel extends _$PlaylistDetailViewModel {
             albumTitle: item.albumTitle,
             duration: item.duration,
             coverUrl: item.coverUrl,
+            cid: item.cid,
           );
 
+          if (i == startIndex) {
+            targetIndex = queueItems.length;
+          }
           final playable = OnlinePlayable.withProxyUrl(audio);
           queueItems.add(playable);
         }
       }
 
-      if (queueItems.isEmpty) {
-        AppLogger.warn('PlaylistDetailViewModel', '没有可播放的音频');
+      if (queueItems.isEmpty ||
+          targetIndex < 0 ||
+          targetIndex >= queueItems.length) {
+        AppLogger.warn('PlaylistDetailViewModel', '没有可播放的音频或目标歌曲不在队列中');
         return false;
       }
 
-      // 替换队列（从点击的歌曲索引开始）
+      // 替换队列（从过滤后队列中的目标索引开始）
       await ref
           .read(queueViewModelProvider.notifier)
-          .setQueue(queueItems, initialIndex: startIndex);
+          .setQueue(queueItems, initialIndex: targetIndex);
 
-      // 播放点击的歌曲（使用 startIndex）
-      final clickedPlayable = queueItems[startIndex];
+      if (!ref.mounted) return false;
+
+      // 播放点击的歌曲（使用 targetIndex）
+      final clickedPlayable = queueItems[targetIndex];
       await ref
           .read(playbackViewModelProvider.notifier)
-          .play(clickedPlayable, index: startIndex);
+          .play(clickedPlayable, index: targetIndex);
 
       return true;
     } catch (e) {
@@ -551,6 +610,7 @@ class PlaylistDetailViewModel extends _$PlaylistDetailViewModel {
       AppLogger.info('PlaylistDetailViewModel', '批量下载: ${items.length}首');
 
       final downloadDir = await _getDownloadDirectory();
+      if (!ref.mounted) return 0;
       final downloadNotifier = ref.read(downloadViewModelProvider.notifier);
 
       for (final item in items) {
@@ -647,31 +707,32 @@ class PlaylistDetailViewModel extends _$PlaylistDetailViewModel {
     String? description,
     String? coverUrl,
   }) async {
-    final playlistId = state.valueOrNull?.maybeWhen(
+    final currentPlaylistId = state.valueOrNull?.maybeWhen(
       loaded: (playlist, _, _) => playlist.id,
       orElse: () => null,
     );
-    if (playlistId == null) return false;
+    if (currentPlaylistId == null) return false;
 
     try {
-      AppLogger.info('PlaylistDetailViewModel', '更新歌单: $playlistId');
+      AppLogger.info('PlaylistDetailViewModel', '更新歌单: $currentPlaylistId');
 
       final updatedPlaylist = await _repository!.updatePlaylist(
-        id: playlistId,
+        id: currentPlaylistId,
         name: name,
         description: description,
         coverUrl: coverUrl,
       );
 
       if (updatedPlaylist != null) {
+        if (!ref.mounted) return true;
         final currentState = state.valueOrNull;
         if (currentState is PlaylistDetailStateLoaded) {
           final newState = currentState.copyWith(playlist: updatedPlaylist);
-          if (!ref.mounted) return true;
           state = AsyncData(newState);
         }
 
-        // 触发 PlaylistViewModel 刷新以同步状态
+        // 触发 PlaylistListNotifier 刷新以同步歌单库列表
+        ref.invalidate(playlistListProvider);
         AppLogger.info('PlaylistDetailViewModel', '更新歌单成功');
         return true;
       }
@@ -684,18 +745,21 @@ class PlaylistDetailViewModel extends _$PlaylistDetailViewModel {
 
   /// 删除歌单
   Future<bool> deletePlaylist() async {
-    final playlistId = state.valueOrNull?.maybeWhen(
+    final currentPlaylistId = state.valueOrNull?.maybeWhen(
       loaded: (playlist, _, _) => playlist.id,
       orElse: () => null,
     );
-    if (playlistId == null) return false;
+    if (currentPlaylistId == null) return false;
 
     try {
-      AppLogger.info('PlaylistDetailViewModel', '删除歌单: $playlistId');
+      AppLogger.info('PlaylistDetailViewModel', '删除歌单: $currentPlaylistId');
 
-      await _repository!.deletePlaylist(playlistId);
+      await _repository!.deletePlaylist(currentPlaylistId);
 
-      // 触发 PlaylistViewModel 刷新以同步状态
+      // 触发 PlaylistListNotifier 刷新以同步歌单库列表
+      if (ref.mounted) {
+        ref.invalidate(playlistListProvider);
+      }
       AppLogger.info('PlaylistDetailViewModel', '删除歌单成功');
       return true;
     } catch (e) {
@@ -764,12 +828,12 @@ class PlaylistDetailViewModel extends _$PlaylistDetailViewModel {
 
   /// 批量移除选中的项目
   Future<BatchOperationResult> batchRemoveItems(List<String> bvids) async {
-    final playlistId = state.valueOrNull?.maybeWhen(
+    final currentPlaylistId = state.valueOrNull?.maybeWhen(
       loaded: (playlist, _, _) => playlist.id,
       orElse: () => null,
     );
 
-    if (playlistId == null) {
+    if (currentPlaylistId == null) {
       return BatchOperationResult(
         success: 0,
         failed: bvids.length,
@@ -777,21 +841,40 @@ class PlaylistDetailViewModel extends _$PlaylistDetailViewModel {
       );
     }
 
+    final isFavorites = currentPlaylistId == Playlist.favorites.id;
+    final trackDao = isFavorites ? ref.read(trackDaoProvider) : null;
+    final favoriteNotifier = isFavorites
+        ? ref.read(favoriteTracksProvider.notifier)
+        : null;
+
     int success = 0;
     int failed = 0;
     final failedItems = <String>[];
+    final succeededItems = <String>{};
 
     AppLogger.info('PlaylistDetailViewModel', '开始批量移除: ${bvids.length}项');
 
-    // 逐个移除（后端暂不支持批量删除接口）
     for (final bvid in bvids) {
       try {
-        final result = await _repository!.removePlaylistItem(
-          playlistId: playlistId,
-          bvid: bvid,
-        );
+        bool result;
+        if (isFavorites) {
+          final track = await trackDao!.getBySourceId(bvid);
+          if (track != null) {
+            await favoriteNotifier!.setFavorite(bvid, false);
+            result = true;
+          } else {
+            result = false;
+          }
+        } else {
+          result = await _repository!.removePlaylistItem(
+            playlistId: currentPlaylistId,
+            bvid: bvid,
+          );
+        }
+
         if (result) {
           success++;
+          succeededItems.add(bvid);
         } else {
           failed++;
           failedItems.add(bvid);
@@ -803,13 +886,26 @@ class PlaylistDetailViewModel extends _$PlaylistDetailViewModel {
       }
     }
 
-    // 更新本地状态 - 移除成功的项目
+    if (!ref.mounted) {
+      return BatchOperationResult(
+        success: success,
+        failed: failed,
+        failedItems: failedItems,
+      );
+    }
+
+    // 更新本地状态 - 仅移除成功项，保留失败项
     if (success > 0) {
       final currentState = state.valueOrNull;
+      int remainingCount = (_batchState.value.totalItems - success).clamp(
+        0,
+        _batchState.value.totalItems,
+      );
       if (currentState is PlaylistDetailStateLoaded) {
         final updatedItems = currentState.items
-            .where((item) => !bvids.contains(item.bvid))
+            .where((item) => !succeededItems.contains(item.bvid))
             .toList();
+        remainingCount = updatedItems.length;
         final updatedPlaylist = currentState.playlist.copyWith(
           itemCount: updatedItems.length,
         );
@@ -821,12 +917,14 @@ class PlaylistDetailViewModel extends _$PlaylistDetailViewModel {
 
       // 同步更新批量状态中的总数和清空选中
       _batchState.value = _batchState.value.copyWith(
-        totalItems: _batchState.value.totalItems - success,
+        totalItems: remainingCount,
         selectedBvids: {},
       );
 
-      // 触发 PlaylistViewModel 刷新
-      ref.invalidate(playlistListProvider);
+      // 触发歌单列表刷新
+      if (!isFavorites) {
+        ref.invalidate(playlistListProvider);
+      }
     }
 
     AppLogger.info('PlaylistDetailViewModel', '批量移除完成: 成功$success, 失败$failed');
@@ -911,9 +1009,3 @@ class PlaylistDetailViewModel extends _$PlaylistDetailViewModel {
 
 /// 排序字段枚举
 enum SortField { title, artist, duration, addedAt }
-
-/// Provider定义
-@riverpod
-PlaylistRepository playlistRepository(Ref ref) {
-  return PlaylistRepository();
-}

@@ -33,7 +33,7 @@ final class ExploreViewModelProvider
   ExploreViewModel create() => ExploreViewModel();
 }
 
-String _$exploreViewModelHash() => r'71b5f9c558afe5e4d0be2198e5a747b9731dd38d';
+String _$exploreViewModelHash() => r'c979612869360634962662a772c1987664f43fc9';
 
 abstract class _$ExploreViewModel extends $AsyncNotifier<ExploreState> {
   FutureOr<ExploreState> build();

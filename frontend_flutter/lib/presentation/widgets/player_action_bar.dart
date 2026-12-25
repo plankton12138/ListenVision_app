@@ -1,8 +1,10 @@
-import 'package:listenvision/core/utils/image_helper.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:listenvision/core/utils/app_logger.dart';
-import 'package:listenvision/models/audio.dart';
+import 'package:listenvision/core/utils/image_helper.dart';
+import 'package:listenvision/core/utils/local_track_id.dart';
+import 'package:listenvision/models/online_playable.dart';
+import 'package:listenvision/models/playable_audio.dart';
 import 'package:listenvision/models/playlist.dart';
 import 'package:listenvision/presentation/providers.dart';
 import 'package:listenvision/presentation/widgets/audio/audio_action_menu.dart';
@@ -13,10 +15,20 @@ import 'package:listenvision/presentation/widgets/audio/audio_action_menu.dart';
 class PlayerActionBar extends ConsumerWidget {
   const PlayerActionBar({super.key});
 
+  String _canonicalTrackId(PlayableAudio playable) {
+    if (!playable.isOnline) return playable.id;
+    if (playable is OnlinePlayable) return playable.bvid;
+    return extractBvid(playable.id);
+  }
+
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final currentId = ref.watch(
-      playbackViewModelProvider.select((s) => s.currentPlayable?.id ?? ''),
+      playbackViewModelProvider.select((s) {
+        final playable = s.currentPlayable;
+        if (playable == null) return '';
+        return _canonicalTrackId(playable);
+      }),
     );
 
     if (currentId.isEmpty) {
@@ -24,12 +36,12 @@ class PlayerActionBar extends ConsumerWidget {
     }
 
     // 收藏状态由 FavoriteTracksNotifier 管理
-    final favoriteTracksAsync = ref.watch(favoriteTracksProvider);
-    final isFavorited =
-        favoriteTracksAsync.whenOrNull(
-          data: (ids) => ids.contains(currentId),
-        ) ??
-        false;
+    final isFavorited = ref.watch(
+      favoriteTracksProvider.select(
+        (async) =>
+            async.whenOrNull(data: (ids) => ids.contains(currentId)) ?? false,
+      ),
+    );
 
     return Row(
       mainAxisAlignment: MainAxisAlignment.spaceEvenly,
@@ -64,7 +76,7 @@ class PlayerActionBar extends ConsumerWidget {
     final currentPlayable = playerState.currentPlayable;
     if (currentPlayable == null) return;
 
-    final bvid = currentPlayable.id;
+    final bvid = _canonicalTrackId(currentPlayable);
 
     AppLogger.logButtonClick(
       '收藏',
@@ -72,22 +84,8 @@ class PlayerActionBar extends ConsumerWidget {
       parameters: {'bvid': bvid, 'title': currentPlayable.title},
     );
 
+    final messenger = ScaffoldMessenger.maybeOf(context);
     try {
-      // 确保 Track 记录存在（FavoriteTracksNotifier.toggle 需要已存在的 track）
-      final trackDao = ref.read(trackDaoProvider);
-      var track = await trackDao.getBySourceId(bvid);
-      track ??= await trackDao.saveFromAudio(
-        Audio(
-          id: bvid,
-          title: currentPlayable.title.isNotEmpty
-              ? currentPlayable.title
-              : '未知标题',
-          artist: currentPlayable.artist,
-          duration: currentPlayable.duration,
-          coverUrl: currentPlayable.coverUrl,
-        ),
-      );
-
       final favoriteNotifier = ref.read(favoriteTracksProvider.notifier);
       final target = await favoriteNotifier.toggle(
         bvid,
@@ -97,14 +95,14 @@ class PlayerActionBar extends ConsumerWidget {
         coverUrl: currentPlayable.coverUrl,
       );
 
-      if (!context.mounted) return;
-
-      _showSnackBar(context, target ? '已添加到我喜欢' : '已从我喜欢移除', Colors.green);
+      _showSnackBarWithMessenger(
+        messenger,
+        target ? '已添加到我喜欢' : '已从我喜欢移除',
+        Colors.green,
+      );
     } catch (e) {
       AppLogger.error('PlayerActionBar', '收藏操作失败: $e');
-      if (context.mounted) {
-        _showSnackBar(context, '操作失败: $e', Colors.red);
-      }
+      _showSnackBarWithMessenger(messenger, '操作失败: $e', Colors.red);
     }
   }
 
@@ -118,13 +116,14 @@ class PlayerActionBar extends ConsumerWidget {
       return;
     }
 
+    final bvid = _canonicalTrackId(currentPlayable);
     AppLogger.logButtonClick('添加到歌单', 'PlayerActionBar');
 
     showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
       builder: (context) => _PlaylistSelectorForPlayer(
-        bvid: currentPlayable.id,
+        bvid: bvid,
         title: currentPlayable.title,
         artist: currentPlayable.artist,
         coverUrl: currentPlayable.coverUrl,
@@ -143,11 +142,12 @@ class PlayerActionBar extends ConsumerWidget {
       return;
     }
 
+    final bvid = _canonicalTrackId(currentPlayable);
     AppLogger.logButtonClick('更多选项', 'PlayerActionBar');
 
     AudioActionMenu.show(
       context,
-      bvid: currentPlayable.id,
+      bvid: bvid,
       title: currentPlayable.title,
       artist: currentPlayable.artist,
       coverUrl: currentPlayable.coverUrl,
@@ -168,9 +168,21 @@ class PlayerActionBar extends ConsumerWidget {
     String message,
     Color backgroundColor,
   ) {
-    ScaffoldMessenger.of(context).showSnackBar(
+    _showSnackBarWithMessenger(
+      ScaffoldMessenger.maybeOf(context),
+      message,
+      backgroundColor,
+    );
+  }
+
+  void _showSnackBarWithMessenger(
+    ScaffoldMessengerState? messenger,
+    String message,
+    Color backgroundColor,
+  ) {
+    messenger?.showSnackBar(
       SnackBar(
-        content: Text(message),
+        content: Text(message, style: const TextStyle(color: Colors.white)),
         backgroundColor: backgroundColor.withAlpha(200),
         duration: const Duration(seconds: 2),
       ),
@@ -360,9 +372,11 @@ class _PlaylistSelectorForPlayerState
   }
 
   void _showCreatePlaylistDialog() {
+    _nameController.clear();
+    final messenger = ScaffoldMessenger.maybeOf(context);
     showDialog<void>(
       context: context,
-      builder: (context) => AlertDialog(
+      builder: (dialogContext) => AlertDialog(
         title: const Text('创建新歌单'),
         content: TextField(
           controller: _nameController,
@@ -374,18 +388,18 @@ class _PlaylistSelectorForPlayerState
         ),
         actions: [
           TextButton(
-            onPressed: () => Navigator.pop(context),
+            onPressed: () => Navigator.pop(dialogContext),
             child: const Text('取消'),
           ),
           TextButton(
             onPressed: () async {
               final name = _nameController.text.trim();
               if (name.isEmpty) {
-                _showSnackBar('请输入歌单名称', Colors.orange);
+                _showSnackBarWithMessenger(messenger, '请输入歌单名称', Colors.orange);
                 return;
               }
 
-              Navigator.pop(context);
+              Navigator.pop(dialogContext);
 
               final playlistNotifier = ref.read(playlistListProvider.notifier);
               final newPlaylist = await playlistNotifier.createPlaylist(
@@ -403,13 +417,11 @@ class _PlaylistSelectorForPlayerState
     );
   }
 
-  void _addToPlaylist(String playlistId) async {
+  Future<void> _addToPlaylist(String playlistId) async {
+    final messenger = ScaffoldMessenger.maybeOf(context);
+    final playlistNotifier = ref.read(playlistListProvider.notifier);
     try {
       AppLogger.info('PlayerActionBar', '添加到歌单: ${widget.bvid} -> $playlistId');
-
-      Navigator.pop(context);
-
-      final playlistNotifier = ref.read(playlistListProvider.notifier);
 
       final success = await playlistNotifier.addItem(
         playlistId,
@@ -421,24 +433,31 @@ class _PlaylistSelectorForPlayerState
       );
 
       if (mounted) {
-        if (success) {
-          _showSnackBar('已添加到歌单', Colors.green);
-        } else {
-          _showSnackBar('添加失败', Colors.red);
-        }
+        Navigator.pop(context);
+      }
+
+      if (success) {
+        _showSnackBarWithMessenger(messenger, '已添加到歌单', Colors.green);
+      } else {
+        _showSnackBarWithMessenger(messenger, '添加失败', Colors.red);
       }
     } catch (e) {
       AppLogger.error('PlayerActionBar', '添加到歌单失败: $e');
       if (mounted) {
-        _showSnackBar('操作失败: $e', Colors.red);
+        Navigator.pop(context);
       }
+      _showSnackBarWithMessenger(messenger, '操作失败: $e', Colors.red);
     }
   }
 
-  void _showSnackBar(String message, Color backgroundColor) {
-    ScaffoldMessenger.of(context).showSnackBar(
+  void _showSnackBarWithMessenger(
+    ScaffoldMessengerState? messenger,
+    String message,
+    Color backgroundColor,
+  ) {
+    messenger?.showSnackBar(
       SnackBar(
-        content: Text(message),
+        content: Text(message, style: const TextStyle(color: Colors.white)),
         backgroundColor: backgroundColor.withAlpha(200),
         duration: const Duration(seconds: 2),
       ),

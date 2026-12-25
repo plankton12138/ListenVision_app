@@ -1,9 +1,10 @@
 import 'package:riverpod_annotation/riverpod_annotation.dart';
 
 import '../../../core/utils/app_logger.dart';
-import '../../../core/storage/shared_storage_service.dart';
 import '../../../data/repositories/playlist_repository.dart';
+import '../../../data/repositories/repository_providers.dart';
 import '../../../models/playlist.dart';
+import 'playlist_detail_viewmodel.dart';
 
 part 'playlist_viewmodel.g.dart';
 
@@ -26,6 +27,7 @@ class PlaylistListNotifier extends _$PlaylistListNotifier {
     try {
       AppLogger.info('PlaylistListNotifier', '初始化歌单列表');
       final playlists = await _repository!.getUserPlaylists();
+      if (!ref.mounted) return playlists;
       AppLogger.info('PlaylistListNotifier', '加载歌单成功: ${playlists.length}个');
       return playlists;
     } catch (e) {
@@ -49,21 +51,14 @@ class PlaylistListNotifier extends _$PlaylistListNotifier {
         coverUrl: coverUrl,
       );
 
+      if (!ref.mounted) return newPlaylist;
+
       if (newPlaylist != null && state.value != null) {
         state = AsyncData([...state.value!, newPlaylist]);
       }
 
       if (newPlaylist != null) {
         AppLogger.info('PlaylistListNotifier', '创建歌单成功: ${newPlaylist.id}');
-        // 异步生成封面（不阻塞创建流程）
-        _repository!.generatePlaylistCover(newPlaylist.id).then((coverPath) {
-          if (coverPath != null) {
-            _repository!.updatePlaylist(
-              id: newPlaylist.id,
-              coverUrl: coverPath,
-            );
-          }
-        });
       }
       return newPlaylist;
     } catch (e) {
@@ -89,6 +84,8 @@ class PlaylistListNotifier extends _$PlaylistListNotifier {
         coverUrl: coverUrl,
       );
 
+      if (!ref.mounted) return updated != null;
+
       if (updated != null && state.value != null) {
         state = AsyncData(
           state.value!.map((p) => p.id == id ? updated : p).toList(),
@@ -111,6 +108,8 @@ class PlaylistListNotifier extends _$PlaylistListNotifier {
       AppLogger.info('PlaylistListNotifier', '删除歌单: $id');
 
       await _repository!.deletePlaylist(id);
+
+      if (!ref.mounted) return true;
 
       if (state.value != null) {
         state = AsyncData(
@@ -149,6 +148,8 @@ class PlaylistListNotifier extends _$PlaylistListNotifier {
         position: position,
       );
 
+      if (!ref.mounted) return true;
+
       if (state.value != null) {
         state = AsyncData(
           state.value!.map((p) {
@@ -159,6 +160,8 @@ class PlaylistListNotifier extends _$PlaylistListNotifier {
           }).toList(),
         );
       }
+
+      ref.invalidate(playlistDetailViewModelProvider(playlistId));
 
       AppLogger.info('PlaylistListNotifier', '添加音频到歌单成功');
       return true;
@@ -176,18 +179,8 @@ class PlaylistListNotifier extends _$PlaylistListNotifier {
   /// 清空数据（登出时调用）
   void clear() {
     _currentPlaylistId = null;
+    if (!ref.mounted) return;
     state = const AsyncData([]);
     AppLogger.info('PlaylistListNotifier', '已清空数据');
   }
-}
-
-/// Provider定义
-@riverpod
-PlaylistRepository playlistRepository(Ref ref) {
-  return PlaylistRepository();
-}
-
-@riverpod
-SharedStorageService sharedStorageService(Ref ref) {
-  return SharedStorageService.instance;
 }

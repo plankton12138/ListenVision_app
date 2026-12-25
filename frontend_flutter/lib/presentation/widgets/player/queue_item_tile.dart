@@ -2,16 +2,14 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/utils/app_logger.dart';
-
-import '../../../models/playable_audio.dart';
-import '../../../models/online_playable.dart';
+import '../../../core/utils/local_track_id.dart';
+import '../../../data/repositories/repository_providers.dart';
 import '../../../models/local_playable.dart';
-import '../../../data/repositories/repository_providers.dart'
-    hide favoriteTracksProvider;
-import '../../../models/audio.dart';
+import '../../../models/online_playable.dart';
+import '../../../models/playable_audio.dart';
+import '../../viewmodels/library/favorite_tracks_notifier.dart';
 import '../../viewmodels/player/playback_viewmodel.dart';
 import '../../viewmodels/player/queue_viewmodel.dart';
-import '../../viewmodels/library/favorite_tracks_notifier.dart';
 import '../common/marquee_text.dart';
 
 /// 队列列表项组件
@@ -42,20 +40,31 @@ class QueueItemTile extends ConsumerWidget {
     this.onLongPress,
   });
 
+  String _canonicalBvid() {
+    if (!playable.isOnline) return playable.id;
+    final current = playable;
+    if (current is OnlinePlayable) {
+      return current.bvid;
+    }
+    return extractBvid(playable.id);
+  }
+
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final theme = Theme.of(context);
 
-    // 获取收藏状态（由 FavoriteTracksNotifier 管理）
+    // 获取收藏状态（使用 select 仅订阅当前曲目，避免全列表重建）
     final isOnline = playable.isOnline;
+    final bvid = _canonicalBvid();
 
-    // 获取纯 BVID（OnlinePlayable.id 现已包含 cid，需用 original.id 取纯 BVID）
-    final bvid = (playable is OnlinePlayable) ? (playable as OnlinePlayable).original.id : playable.id;
-
-    final favoriteTracksAsync = ref.watch(favoriteTracksProvider);
-    final isFavorited = favoriteTracksAsync.whenOrNull(
-      data: (ids) => ids.contains(bvid),
-    ) ?? false;
+    final isFavorited = isOnline
+        ? ref.watch(
+            favoriteTracksProvider.select(
+              (async) =>
+                  async.whenOrNull(data: (ids) => ids.contains(bvid)) ?? false,
+            ),
+          )
+        : false;
 
     return Container(
       decoration: BoxDecoration(
@@ -103,10 +112,13 @@ class QueueItemTile extends ConsumerWidget {
                 icon: const Icon(Icons.play_circle_outline),
                 tooltip: '下一首播放',
                 onPressed: () {
-                  AppLogger.logButtonClick('下一首播放', 'QueueItemTile',
-                    parameters: {'title': playable.title});
+                  AppLogger.logButtonClick(
+                    '下一首播放',
+                    'QueueItemTile',
+                    parameters: {'title': playable.title},
+                  );
                   ref.read(queueViewModelProvider.notifier).insertNext(playable);
-                  ScaffoldMessenger.of(context).showSnackBar(
+                  ScaffoldMessenger.maybeOf(context)?.showSnackBar(
                     SnackBar(content: Text('已添加到下一首: ${playable.title}')),
                   );
                 },
@@ -114,18 +126,23 @@ class QueueItemTile extends ConsumerWidget {
 
             // 更多按钮
             PopupMenuButton<String>(
-              onSelected: (value) => _handleMenuAction(context, ref, value),
+              onSelected: (value) => _handleMenuAction(
+                ScaffoldMessenger.maybeOf(context),
+                ref,
+                value,
+              ),
               itemBuilder: (context) => [
-                const PopupMenuItem(
-                  value: 'next',
-                  child: Row(
-                    children: [
-                      Icon(Icons.play_circle_outline),
-                      SizedBox(width: 8),
-                      Text('下一首播放'),
-                    ],
+                if (!isCurrent)
+                  const PopupMenuItem(
+                    value: 'next',
+                    child: Row(
+                      children: [
+                        Icon(Icons.play_circle_outline),
+                        SizedBox(width: 8),
+                        Text('下一首播放'),
+                      ],
+                    ),
                   ),
-                ),
                 const PopupMenuItem(
                   value: 'remove',
                   child: Row(
@@ -143,8 +160,11 @@ class QueueItemTile extends ConsumerWidget {
 
         onTap: onTap ??
             () {
-              AppLogger.logButtonClick('播放队列项', 'QueueItemTile',
-                parameters: {'index': index});
+              AppLogger.logButtonClick(
+                '播放队列项',
+                'QueueItemTile',
+                parameters: {'index': index},
+              );
               // 设置队列索引
               ref.read(queueViewModelProvider.notifier).setCurrentIndex(index);
               // 使用 PlaybackViewModel 播放
@@ -160,8 +180,11 @@ class QueueItemTile extends ConsumerWidget {
 
         onLongPress: onLongPress ??
             () {
-              AppLogger.logButtonClick('长按队列项', 'QueueItemTile',
-                parameters: {'title': playable.title});
+              AppLogger.logButtonClick(
+                '长按队列项',
+                'QueueItemTile',
+                parameters: {'title': playable.title},
+              );
               _showMoreOptions(context, ref);
             },
       ),
@@ -169,53 +192,71 @@ class QueueItemTile extends ConsumerWidget {
   }
 
   /// 切换收藏状态
-  Future<void> _toggleFavorite(BuildContext context, WidgetRef ref, String bvid) async {
-    AppLogger.logButtonClick('切换收藏', 'QueueItemTile',
-      parameters: {'bvid': bvid, 'title': playable.title});
+  Future<void> _toggleFavorite(
+    BuildContext context,
+    WidgetRef ref,
+    String bvid,
+  ) async {
+    AppLogger.logButtonClick(
+      '切换收藏',
+      'QueueItemTile',
+      parameters: {'bvid': bvid, 'title': playable.title},
+    );
 
-    // 确保 Track 记录存在
-    final trackDao = ref.read(trackDaoProvider);
-    var track = await trackDao.getBySourceId(bvid);
-    track ??= await trackDao.saveFromAudio(Audio(
-        id: bvid,
-        title: playable.title.isNotEmpty ? playable.title : '未知标题',
+    final messenger = ScaffoldMessenger.maybeOf(context);
+    final favoriteNotifier = ref.read(favoriteTracksProvider.notifier);
+
+    try {
+      final target = await favoriteNotifier.toggle(
+        bvid,
+        title: playable.title,
         artist: playable.artist,
         duration: playable.duration,
         coverUrl: playable.coverUrl,
-      ));
+      );
 
-    final target = await ref.read(favoriteTracksProvider.notifier).toggle(
-      bvid,
-      title: playable.title,
-      artist: playable.artist,
-      duration: playable.duration,
-      coverUrl: playable.coverUrl,
-    );
-
-    if (context.mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
+      messenger?.showSnackBar(
         SnackBar(
           content: Text(target ? '已添加到收藏' : '已取消收藏'),
           duration: const Duration(seconds: 1),
+        ),
+      );
+    } catch (e) {
+      AppLogger.error('QueueItemTile', '收藏操作失败: $e');
+      messenger?.showSnackBar(
+        SnackBar(
+          content: Text('操作失败: $e'),
+          duration: const Duration(seconds: 2),
         ),
       );
     }
   }
 
   /// 处理菜单操作
-  void _handleMenuAction(BuildContext context, WidgetRef ref, String action) {
+  void _handleMenuAction(
+    ScaffoldMessengerState? messenger,
+    WidgetRef ref,
+    String action,
+  ) {
     switch (action) {
       case 'next':
-        AppLogger.logButtonClick('下一首播放', 'QueueItemTile',
-          parameters: {'title': playable.title});
+        if (isCurrent) return;
+        AppLogger.logButtonClick(
+          '下一首播放',
+          'QueueItemTile',
+          parameters: {'title': playable.title},
+        );
         ref.read(queueViewModelProvider.notifier).insertNext(playable);
-        ScaffoldMessenger.of(context).showSnackBar(
+        messenger?.showSnackBar(
           SnackBar(content: Text('已添加到下一首: ${playable.title}')),
         );
         break;
       case 'remove':
-        AppLogger.logButtonClick('删除队列项', 'QueueItemTile',
-          parameters: {'index': index, 'title': playable.title});
+        AppLogger.logButtonClick(
+          '删除队列项',
+          'QueueItemTile',
+          parameters: {'index': index, 'title': playable.title},
+        );
         ref.read(queueViewModelProvider.notifier).removeAt(index);
         break;
     }
@@ -223,26 +264,28 @@ class QueueItemTile extends ConsumerWidget {
 
   /// 显示更多选项（底部菜单）
   void _showMoreOptions(BuildContext context, WidgetRef ref) {
+    final messenger = ScaffoldMessenger.maybeOf(context);
     showModalBottomSheet(
       context: context,
-      builder: (context) => SafeArea(
+      builder: (sheetContext) => SafeArea(
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            ListTile(
-              leading: const Icon(Icons.play_circle_outline),
-              title: const Text('下一首播放'),
-              onTap: () {
-                Navigator.pop(context);
-                _handleMenuAction(context, ref, 'next');
-              },
-            ),
+            if (!isCurrent)
+              ListTile(
+                leading: const Icon(Icons.play_circle_outline),
+                title: const Text('下一首播放'),
+                onTap: () {
+                  Navigator.pop(sheetContext);
+                  _handleMenuAction(messenger, ref, 'next');
+                },
+              ),
             ListTile(
               leading: const Icon(Icons.remove_circle_outline),
               title: const Text('从列表移除'),
               onTap: () {
-                Navigator.pop(context);
-                _handleMenuAction(context, ref, 'remove');
+                Navigator.pop(sheetContext);
+                _handleMenuAction(messenger, ref, 'remove');
               },
             ),
             // 添加分隔线
@@ -250,7 +293,7 @@ class QueueItemTile extends ConsumerWidget {
             ListTile(
               leading: const Icon(Icons.close),
               title: const Text('取消'),
-              onTap: () => Navigator.pop(context),
+              onTap: () => Navigator.pop(sheetContext),
             ),
           ],
         ),
@@ -312,7 +355,7 @@ class QueueItemTile extends ConsumerWidget {
     }
 
     // 在线音频：判断是否已下载（使用纯 BVID）
-    final bvid = (playable is OnlinePlayable) ? (playable as OnlinePlayable).original.id : playable.id;
+    final bvid = _canonicalBvid();
     final isDownloadedAsync = ref.watch(isTrackDownloadedProvider(bvid));
 
     return isDownloadedAsync.when(

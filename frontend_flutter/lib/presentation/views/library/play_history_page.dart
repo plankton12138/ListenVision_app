@@ -39,17 +39,22 @@ class _PlayHistoryPageState extends ConsumerState<PlayHistoryPage> {
   }
 
   void _onScroll() {
+    if (!_scrollController.hasClients) return;
+    final notifier = ref.read(historyViewModelProvider.notifier);
+    if (!notifier.hasMore || _isLoadingMore) return;
     if (_scrollController.position.pixels >=
-            _scrollController.position.maxScrollExtent - 200 &&
-        !_isLoadingMore) {
+        _scrollController.position.maxScrollExtent - 200) {
       _loadMore();
     }
   }
 
   Future<void> _loadMore() async {
     _isLoadingMore = true;
-    await ref.read(historyViewModelProvider.notifier).loadMoreHistory();
-    _isLoadingMore = false;
+    try {
+      await ref.read(historyViewModelProvider.notifier).loadMoreHistory();
+    } finally {
+      _isLoadingMore = false;
+    }
   }
 
   @override
@@ -224,7 +229,7 @@ class _PlayHistoryPageState extends ConsumerState<PlayHistoryPage> {
             action: SnackBarAction(
               label: '撤销',
               onPressed: () {
-                ref.read(historyViewModelProvider.notifier).undoRemove();
+                ref.read(historyViewModelProvider.notifier).undoRemove(item.id);
               },
             ),
           ),
@@ -256,19 +261,17 @@ class _PlayHistoryPageState extends ConsumerState<PlayHistoryPage> {
     return ClipRRect(
       borderRadius: BorderRadius.circular(8),
       child: coverUrl != null && coverUrl.isNotEmpty
-          ? ImageHelper.networkImage(
+          ? ImageHelper.cachedNetworkImage(
               coverUrl,
               width: 56,
               height: 56,
               fit: BoxFit.cover,
-              errorBuilder: (context, error, stackTrace) {
-                return Container(
-                  width: 56,
-                  height: 56,
-                  color: Colors.grey[300],
-                  child: const Icon(Icons.music_note),
-                );
-              },
+              errorWidget: Container(
+                width: 56,
+                height: 56,
+                color: Colors.grey[300],
+                child: const Icon(Icons.music_note),
+              ),
             )
           : Container(
               width: 56,
@@ -292,24 +295,29 @@ class _PlayHistoryPageState extends ConsumerState<PlayHistoryPage> {
           initialIndex: 0,
         );
 
+    if (!mounted) return;
+
     // 使用 PlaybackViewModel 播放
     ref.read(playbackViewModelProvider.notifier).play(playable, index: 0);
 
-    if (mounted) {
-      context.go('/');
-    }
+    context.go('/');
 
     AppLogger.info('PlayHistoryPage', '播放历史记录: ${audio.title}');
   }
 
-  /// 格式化时长
+  /// 格式化时长（mm:ss 或 hh:mm:ss）
   String _formatDuration(int seconds) {
+    if (seconds <= 0) return '00:00';
     final hours = seconds ~/ 3600;
     final minutes = (seconds % 3600) ~/ 60;
+    final secs = seconds % 60;
     if (hours > 0) {
-      return '${hours}h ${minutes}m';
+      return '${hours.toString().padLeft(2, '0')}:'
+          '${minutes.toString().padLeft(2, '0')}:'
+          '${secs.toString().padLeft(2, '0')}';
     }
-    return '${minutes}m';
+    return '${minutes.toString().padLeft(2, '0')}:'
+        '${secs.toString().padLeft(2, '0')}';
   }
 
   /// 显示清空历史对话框

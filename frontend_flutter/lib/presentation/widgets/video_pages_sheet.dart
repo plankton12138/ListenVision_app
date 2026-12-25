@@ -56,7 +56,7 @@ class VideoPagesSheet extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final maxHeight = MediaQuery.of(context).size.height * 0.6;
+    final maxHeight = MediaQuery.sizeOf(context).height * 0.6;
 
     return Container(
       constraints: BoxConstraints(maxHeight: maxHeight),

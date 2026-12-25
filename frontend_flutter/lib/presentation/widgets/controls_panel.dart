@@ -33,19 +33,8 @@ class ControlsPanel extends ConsumerWidget {
       mainAxisSize: MainAxisSize.min,
       mainAxisAlignment: MainAxisAlignment.spaceEvenly,
       children: [
-        // 时间显示（当前位置/总时长）
-        Consumer(
-          builder: (context, ref, _) =>
-              _buildTimeDisplay(context, ref.watch(playbackViewModelProvider)),
-        ),
-        // 进度条
-        Consumer(
-          builder: (context, ref, _) => _buildProgressBar(
-            context,
-            ref.watch(playbackViewModelProvider),
-            playerViewModel,
-          ),
-        ),
+        // 时间显示与进度条（拖拽期间本地暂存进度，松手时触发 seek）
+        const _ControlsProgressSection(),
         // 控制按钮
         _buildControlButtons(context, ref, playerState, playerViewModel),
       ],
@@ -62,152 +51,6 @@ class ControlsPanel extends ConsumerWidget {
   void _playNext(BuildContext context, WidgetRef ref) {
     final playbackNotifier = ref.read(playbackViewModelProvider.notifier);
     playbackNotifier.next();
-  }
-
-  /// 构建时间显示
-  ///
-  /// 优先显示用户友好的状态消息和错误提示
-  /// 当有有效时长和位置时优先显示时间，而不是状态
-  Widget _buildTimeDisplay(BuildContext context, playerState) {
-    final duration = playerState.duration ?? Duration.zero;
-    final position = playerState.position;
-    final hasValidDuration = duration > Duration.zero;
-    final hasValidPosition = position >= Duration.zero;
-    final hasPlaybackProgress =
-        hasValidPosition && (position > Duration.zero || playerState.isPlaying);
-
-    // UX改进：优先显示错误状态（最优先）
-    if (playerState.errorMessage != null) {
-      return Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          const Icon(Icons.error_outline, color: Colors.red, size: 16),
-          const SizedBox(width: 4),
-          Text(
-            playerState.errorMessage!.isNotEmpty
-                ? playerState.errorMessage!
-                : '播放失败',
-            style: const TextStyle(color: Colors.red),
-          ),
-        ],
-      );
-    }
-
-    // 修复：如果有有效的时间信息，优先显示时间（而不是状态消息）
-    // 这样可以避免自动切歌后显示"播放完成"或"加载中"而不显示时间
-    if (hasValidDuration && hasPlaybackProgress) {
-      return Text(
-        '${position.toString().split('.')[0]} / '
-        '${duration.toString().split('.')[0]}',
-      );
-    }
-
-    if (!hasValidDuration && hasPlaybackProgress) {
-      return Text('${position.toString().split('.')[0]} / --:--');
-    }
-
-    // 加载状态（来自 PlaybackController）
-    if (playerState.isLoading) {
-      return const Text('加载中...', style: TextStyle(color: Colors.blue));
-    }
-
-    // 已完成状态 - 只有在没有有效时长时才显示
-    if (playerState.isCompleted && !hasValidDuration) {
-      return const Text('播放完成', style: TextStyle(color: Colors.green));
-    }
-
-    // 空闲状态
-    if (playerState.currentPlayable == null) {
-      return const Text('就绪', style: TextStyle(color: Colors.grey));
-    }
-
-    // 默认显示时间（即使为0）
-    return Text(
-      '${position.toString().split('.')[0]} / '
-      '${duration.toString().split('.')[0]}',
-    );
-  }
-
-  /// 构建进度条
-  ///
-  /// 在有状态消息或错误时显示友好提示
-  /// 只要有有效时长就显示进度条，而不是加载指示器
-  Widget _buildProgressBar(BuildContext context, playerState, playerViewModel) {
-    final duration = playerState.duration ?? Duration.zero;
-    final durationSec = duration.inSeconds;
-    final positionSec = playerState.position.inSeconds;
-
-    // 确保值在有效范围内
-    final safeValue = (durationSec > 0 && positionSec <= durationSec)
-        ? positionSec.toDouble()
-        : 0.0;
-
-    // 修复：只要有有效时长，就显示进度条（即使正在加载）
-    // 这样可以避免音频已经开始播放但进度条仍显示加载中的问题
-    final hasValidDuration = durationSec > 0;
-
-    // UX改进：有错误时显示重试提示
-    if (playerState.errorMessage != null) {
-      return SizedBox(
-        height: 48,
-        child: Center(
-          child: TextButton.icon(
-            onPressed: () {
-              AppLogger.logButtonClick('重试', 'ControlsPanel');
-              // 重试播放当前音频
-              if (playerState.currentPlayable != null) {
-                playerViewModel.play(playerState.currentPlayable!);
-              }
-            },
-            icon: const Icon(Icons.refresh, color: Colors.blue),
-            label: const Text('点击重试', style: TextStyle(color: Colors.blue)),
-          ),
-        ),
-      );
-    }
-
-    // 修复：如果有有效时长，显示进度条（优先于状态消息和加载状态）
-    if (hasValidDuration) {
-      return Slider(
-        value: safeValue,
-        min: 0,
-        max: durationSec.toDouble(),
-        activeColor: Colors.green,
-        inactiveColor: Colors.grey,
-        onChanged: (value) {
-          AppLogger.logButtonClick(
-            '进度条',
-            'ControlsPanel',
-            parameters: {'position': value.toInt()},
-          );
-          playerViewModel.seek(Duration(seconds: value.toInt()));
-        },
-      );
-    }
-
-    // 加载时显示进度指示器（没有有效时长时）
-    if (playerState.isLoading) {
-      return const SizedBox(
-        height: 24,
-        child: Center(
-          child: SizedBox(
-            width: 24,
-            height: 24,
-            child: CircularProgressIndicator(strokeWidth: 2),
-          ),
-        ),
-      );
-    }
-
-    // 默认显示不可用的进度条
-    return Slider(
-      value: 0,
-      min: 0,
-      max: 1.0,
-      activeColor: Colors.green,
-      inactiveColor: Colors.grey,
-      onChanged: null,
-    );
   }
 
   /// 构建控制按钮
@@ -274,6 +117,181 @@ class ControlsPanel extends ConsumerWidget {
           ],
         ),
       ],
+    );
+  }
+}
+
+/// 播放时间显示与进度条（拖拽期间本地暂存，松手时触发 seek）
+class _ControlsProgressSection extends ConsumerStatefulWidget {
+  const _ControlsProgressSection();
+
+  @override
+  ConsumerState<_ControlsProgressSection> createState() =>
+      _ControlsProgressSectionState();
+}
+
+class _ControlsProgressSectionState
+    extends ConsumerState<_ControlsProgressSection> {
+  double? _dragSeconds;
+
+  @override
+  Widget build(BuildContext context) {
+    final playerState = ref.watch(playbackViewModelProvider);
+    final playerViewModel = ref.read(playbackViewModelProvider.notifier);
+
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        _buildTimeDisplay(context, playerState),
+        _buildProgressBar(context, playerState, playerViewModel),
+      ],
+    );
+  }
+
+  /// 构建时间显示
+  Widget _buildTimeDisplay(BuildContext context, PlaybackState playerState) {
+    final duration = playerState.duration ?? Duration.zero;
+    final position = _dragSeconds != null
+        ? Duration(seconds: _dragSeconds!.round())
+        : playerState.position;
+    final hasValidDuration = duration > Duration.zero;
+    final hasValidPosition = position >= Duration.zero;
+    final hasPlaybackProgress =
+        hasValidPosition &&
+        (position > Duration.zero ||
+            playerState.isPlaying ||
+            _dragSeconds != null);
+
+    // 优先显示错误状态
+    if (playerState.errorMessage != null) {
+      return Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          const Icon(Icons.error_outline, color: Colors.red, size: 16),
+          const SizedBox(width: 4),
+          Flexible(
+            child: Text(
+              playerState.errorMessage!.isNotEmpty
+                  ? playerState.errorMessage!
+                  : '播放失败',
+              style: const TextStyle(color: Colors.red),
+              overflow: TextOverflow.ellipsis,
+            ),
+          ),
+        ],
+      );
+    }
+
+    if (hasValidDuration && hasPlaybackProgress) {
+      return Text(
+        '${position.toString().split('.')[0]} / '
+        '${duration.toString().split('.')[0]}',
+      );
+    }
+
+    if (!hasValidDuration && hasPlaybackProgress) {
+      return Text('${position.toString().split('.')[0]} / --:--');
+    }
+
+    if (playerState.isLoading) {
+      return const Text('加载中...', style: TextStyle(color: Colors.blue));
+    }
+
+    if (playerState.isCompleted && !hasValidDuration) {
+      return const Text('播放完成', style: TextStyle(color: Colors.green));
+    }
+
+    if (playerState.currentPlayable == null) {
+      return const Text('就绪', style: TextStyle(color: Colors.grey));
+    }
+
+    return Text(
+      '${position.toString().split('.')[0]} / '
+      '${duration.toString().split('.')[0]}',
+    );
+  }
+
+  /// 构建进度条
+  Widget _buildProgressBar(
+    BuildContext context,
+    PlaybackState playerState,
+    dynamic playerViewModel,
+  ) {
+    final duration = playerState.duration ?? Duration.zero;
+    final durationSec = duration.inSeconds;
+    final positionSec = playerState.position.inSeconds;
+    final hasValidDuration = durationSec > 0;
+
+    // 钳位到 [0, durationSec]，避免超出时长时跳回 0.0
+    final maxSec = durationSec.toDouble();
+    final effectiveSec = _dragSeconds ?? positionSec.toDouble();
+    final safeValue = hasValidDuration ? effectiveSec.clamp(0.0, maxSec) : 0.0;
+
+    if (playerState.errorMessage != null) {
+      return SizedBox(
+        height: 48,
+        child: Center(
+          child: TextButton.icon(
+            onPressed: () {
+              AppLogger.logButtonClick('重试', 'ControlsPanel');
+              if (playerState.currentPlayable != null) {
+                playerViewModel.play(playerState.currentPlayable!);
+              }
+            },
+            icon: const Icon(Icons.refresh, color: Colors.blue),
+            label: const Text('点击重试', style: TextStyle(color: Colors.blue)),
+          ),
+        ),
+      );
+    }
+
+    if (hasValidDuration) {
+      return Slider(
+        value: safeValue,
+        min: 0,
+        max: maxSec,
+        activeColor: Colors.green,
+        inactiveColor: Colors.grey,
+        onChanged: (value) {
+          setState(() {
+            _dragSeconds = value.clamp(0.0, maxSec);
+          });
+        },
+        onChangeEnd: (value) {
+          final clampedSec = value.clamp(0.0, maxSec).round();
+          AppLogger.logButtonClick(
+            '进度条',
+            'ControlsPanel',
+            parameters: {'position': clampedSec},
+          );
+          setState(() {
+            _dragSeconds = null;
+          });
+          playerViewModel.seek(Duration(seconds: clampedSec));
+        },
+      );
+    }
+
+    if (playerState.isLoading) {
+      return const SizedBox(
+        height: 24,
+        child: Center(
+          child: SizedBox(
+            width: 24,
+            height: 24,
+            child: CircularProgressIndicator(strokeWidth: 2),
+          ),
+        ),
+      );
+    }
+
+    return const Slider(
+      value: 0,
+      min: 0,
+      max: 1.0,
+      activeColor: Colors.green,
+      inactiveColor: Colors.grey,
+      onChanged: null,
     );
   }
 }

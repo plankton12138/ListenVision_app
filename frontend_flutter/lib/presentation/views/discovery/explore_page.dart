@@ -107,6 +107,7 @@ class _ExplorePageState extends ConsumerState<ExplorePage>
     exploreState.whenData((state) {
       if (state is ExploreStateInitial) {
         WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (!mounted) return;
           if (_tabController.index == 0) {
             ref.read(exploreViewModelProvider.notifier).loadRecommended();
           }
@@ -128,9 +129,7 @@ class _ExplorePageState extends ConsumerState<ExplorePage>
           loading: () => _buildLoadingView(),
           notBound: () => _buildLoadingView(),
           loaded: (items, hasMore, currentPage, type) =>
-              type == ExploreType.recommended
-              ? _buildRecommendList(items, hasMore)
-              : _buildLoadingView(),
+              _buildRecommendList(items, hasMore),
           error: (message) => _buildErrorView(
             message,
             () => ref.read(exploreViewModelProvider.notifier).refresh(),
@@ -310,16 +309,7 @@ class _ExplorePageState extends ConsumerState<ExplorePage>
   }
 
   Widget _buildLoadingView() {
-    return Scaffold(
-      appBar: AppBar(
-        title: Text(
-          '发现',
-          style: TextStyle(fontSize: UIConstants.fontSizeLarge),
-        ),
-      ),
-      drawer: const MyDrawer(),
-      body: const Center(child: CircularProgressIndicator()),
-    );
+    return const Center(child: CircularProgressIndicator());
   }
 
   Widget _buildErrorView(String message, VoidCallback onRetry) {
@@ -360,7 +350,23 @@ class _ExplorePageState extends ConsumerState<ExplorePage>
       );
 
       final playable = OnlinePlayable.withProxyUrl(audio);
-      await ref.read(playbackViewModelProvider.notifier).play(playable);
+      await ref
+          .read(queueViewModelProvider.notifier)
+          .add(playable, playImmediately: true);
+      if (!mounted) return;
+
+      final queueState = ref.read(queueViewModelProvider);
+      final queueIndex = queueState.queue?.currentIndex ?? 0;
+      final tracks = queueState.queue?.tracks;
+      if (tracks != null && queueIndex >= 0 && queueIndex < tracks.length) {
+        await ref
+            .read(playbackViewModelProvider.notifier)
+            .play(tracks[queueIndex], index: queueIndex);
+      } else {
+        await ref
+            .read(playbackViewModelProvider.notifier)
+            .play(playable, index: 0);
+      }
 
       if (mounted) {
         SnackbarHelper.showPlaying(context, item.title, artist: item.author);

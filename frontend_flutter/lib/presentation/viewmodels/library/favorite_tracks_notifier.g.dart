@@ -43,7 +43,7 @@ final class FavoriteTracksNotifierProvider
 }
 
 String _$favoriteTracksNotifierHash() =>
-    r'9d72f34a11d733c5c656a8c23d44d6b2b59c7706';
+    r'1ba5c70ff660aabfdc54e4ad3570c7b50a70fbc9';
 
 /// 收藏状态 Notifier
 ///

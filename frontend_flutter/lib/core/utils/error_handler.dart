@@ -53,8 +53,8 @@ class ErrorHandler {
 
   /// 映射自定义异常到中文消息
   static String _mapAppException(AppException e) {
-    // 所有 AppException 子类都有 message 属性，直接返回
-    return e.message;
+    // 优先使用异常的用户友好提示（子类可覆写 userMessage）
+    return e.userMessage;
   }
 
   /// 映射 DioException 到中文消息
@@ -117,6 +117,8 @@ class ErrorHandler {
         return '请求的资源不存在';
       case 409:
         return '资源冲突，请检查是否重复提交';
+      case 429:
+        return '请求过于频繁，请稍后重试';
       case 500:
         return '服务器内部错误';
       case 502:
@@ -249,23 +251,33 @@ class ErrorHandler {
 
   /// 判断错误是否可重试
   ///
-  /// 某些错误（如网络超时、服务器错误）可以重试
-  /// 某些错误（如认证失败、参数错误）不应重试
+  /// 某些错误（如网络超时、服务器错误、限流 429）可以重试
+  /// 某些错误（如认证失败、参数错误、无效响应）不应重试
   static bool isRetryable(dynamic error) {
+    if (error is SocketException) {
+      return true;
+    }
+
     if (error is AppException) {
-      return error is NetworkException ||
-          (error is ServerException &&
-              error.statusCode != null &&
-              error.statusCode! >= 500);
+      if (error is NetworkException) {
+        return error.code != NetworkException.invalidResponseCode;
+      }
+      if (error is ServerException) {
+        final statusCode = error.statusCode;
+        return statusCode != null && (statusCode >= 500 || statusCode == 429);
+      }
+      return false;
     }
 
     if (error is DioException) {
+      final statusCode = error.response?.statusCode;
       return error.type == DioExceptionType.connectionTimeout ||
           error.type == DioExceptionType.sendTimeout ||
           error.type == DioExceptionType.receiveTimeout ||
           error.type == DioExceptionType.connectionError ||
-          (error.response?.statusCode != null &&
-              error.response!.statusCode! >= 500);
+          (error.type == DioExceptionType.unknown &&
+              error.error is SocketException) ||
+          (statusCode != null && (statusCode >= 500 || statusCode == 429));
     }
 
     return false;
@@ -273,6 +285,10 @@ class ErrorHandler {
 
   /// 判断是否为网络错误
   static bool isNetworkError(dynamic error) {
+    if (error is SocketException) {
+      return true;
+    }
+
     if (error is NetworkException) {
       return true;
     }
@@ -281,7 +297,9 @@ class ErrorHandler {
       return error.type == DioExceptionType.connectionTimeout ||
           error.type == DioExceptionType.sendTimeout ||
           error.type == DioExceptionType.receiveTimeout ||
-          error.type == DioExceptionType.connectionError;
+          error.type == DioExceptionType.connectionError ||
+          (error.type == DioExceptionType.unknown &&
+              error.error is SocketException);
     }
 
     return false;

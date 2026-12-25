@@ -1,6 +1,8 @@
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/material.dart';
 
+import '../../services/bilibili_headers.dart';
+
 /// 图片缓存工具类
 ///
 /// 使用 cached_network_image 提供图片缓存功能
@@ -22,12 +24,9 @@ class ImageHelper {
     errorBuilder: errorBuilder,
   );
 
-  /// 返回图片URL（纯前端架构：直接返回原始URL）
+  /// 返回标准化后的图片 URL（纯前端架构：统一升级为 HTTPS）
   static String convertToProxyUrl(String url) {
-    if (url.startsWith('//')) {
-      return 'https:$url';
-    }
-    return url;
+    return normalizeBilibiliUrl(url);
   }
 
   /// 缓存的网络图片
@@ -47,20 +46,35 @@ class ImageHelper {
     Widget? errorWidget,
     ImageErrorWidgetBuilder? errorBuilder,
   }) {
-    // 转换为代理 URL（解决线上 CORS 问题）
+    // 标准化为 HTTPS URL，兼容 B 站协议相对路径与明文 HTTP
     final url = convertToProxyUrl(imageUrl);
 
     return LayoutBuilder(
       builder: (context, constraints) {
         final ratio = MediaQuery.devicePixelRatioOf(context);
         int? pixels(double? explicit, double available) {
-          final logical = explicit ?? (available.isFinite ? available : null);
-          if (logical == null || logical <= 0) return null;
+          final logical = (explicit != null && explicit.isFinite)
+              ? explicit
+              : (available.isFinite ? available : null);
+          if (logical == null ||
+              logical <= 0 ||
+              !ratio.isFinite ||
+              ratio <= 0) {
+            return null;
+          }
           return (logical * ratio).ceil().clamp(1, 2048);
         }
 
+        // 仅设置单一维度的内存解码尺寸（宽度受限时只传 memCacheWidth，否则传 memCacheHeight），
+        // 避免同时传入两个维度导致 16:9 封面在解码阶段被强制拉伸变形。
+        final cacheWidth = pixels(width, constraints.maxWidth);
+        final cacheHeight = cacheWidth == null
+            ? pixels(height, constraints.maxHeight)
+            : null;
+
         return CachedNetworkImage(
           imageUrl: url,
+          httpHeaders: bilibiliHeaders,
           width: width,
           height: height,
           fit: fit,
@@ -87,8 +101,8 @@ class ImageHelper {
                 color: Colors.grey[300],
                 child: const Icon(Icons.broken_image, color: Colors.grey),
               ),
-          memCacheWidth: pixels(width, constraints.maxWidth),
-          memCacheHeight: pixels(height, constraints.maxHeight),
+          memCacheWidth: cacheWidth,
+          memCacheHeight: cacheHeight,
           maxWidthDiskCache: 2048,
           maxHeightDiskCache: 2048,
         );

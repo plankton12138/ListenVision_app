@@ -6,49 +6,48 @@
 /// - 使用 freezed 生成不可变类（P2 阶段集成）
 library;
 
-// ==================== 兼容旧代码 ====================
-
-/// API 异常类（已废弃）
-///
-/// 从 exceptions/api_exception.dart 迁移
-/// @Deprecated('请使用 ServerException 或 NetworkException')
-class ApiException implements Exception {
-  final String message;
-  final int statusCode;
-
-  ApiException(this.message, this.statusCode);
-
-  @override
-  String toString() => 'ApiException: $message (状态码: $statusCode)';
-}
-
-// ==================== 新异常体系 ====================
+// ==================== 异常体系 ====================
 
 /// 基础异常类
 ///
 /// 所有自定义异常的基类
 abstract class AppException implements Exception {
-  const AppException(this.message, [this.code]);
+  const AppException(this.message, [Object? code]) : _code = code;
 
   final String message;
-  final String? code;
+  final Object? _code;
+
+  Object? get code => _code;
+
+  /// 用户友好的错误提示文案，子类可覆写以提供更精确的提示
+  String get userMessage => message;
 
   @override
-  String toString() => 'AppException: $message${code != null ? ' (code: $code)' : ''}';
+  String toString() =>
+      'AppException: $message${code != null ? ' (code: $code)' : ''}';
 }
 
 // ==================== 网络相关异常 ====================
 
 /// 任务被取消异常
 class TaskCanceledException extends AppException {
-  const TaskCanceledException([String message = '任务已取消']) : super(message, 'TASK_CANCELED');
+  const TaskCanceledException([String message = '任务已取消'])
+    : super(message, 'TASK_CANCELED');
+
+  @override
+  String? get code => super.code as String?;
 }
 
 /// 网络请求异常
 ///
 /// 请求失败、超时、无网络连接等情况
 class NetworkException extends AppException {
-  const NetworkException(super.message, [super.code]);
+  static const String invalidResponseCode = 'INVALID_RESPONSE';
+
+  const NetworkException(super.message, [String? super.code]);
+
+  @override
+  String? get code => super.code as String?;
 
   factory NetworkException.requestFailed() {
     return const NetworkException('网络请求失败', 'NETWORK_REQUEST_FAILED');
@@ -63,7 +62,7 @@ class NetworkException extends AppException {
   }
 
   factory NetworkException.invalidResponse() {
-    return const NetworkException('无效的响应', 'INVALID_RESPONSE');
+    return const NetworkException('无效的响应', invalidResponseCode);
   }
 }
 
@@ -73,9 +72,12 @@ class NetworkException extends AppException {
 ///
 /// 服务器返回错误状态码
 class ServerException extends AppException {
-  const ServerException(super.message, [super.code, this.statusCode]);
+  const ServerException(super.message, [String? super.code, this.statusCode]);
 
   final int? statusCode;
+
+  @override
+  String? get code => super.code as String?;
 
   factory ServerException.internalError() {
     return const ServerException('服务器内部错误', 'SERVER_INTERNAL_ERROR', 500);
@@ -93,7 +95,14 @@ class ServerException extends AppException {
     return const ServerException('无权限访问', 'FORBIDDEN', 403);
   }
 
+  factory ServerException.rateLimited() {
+    return const ServerException('请求过于频繁，请稍后重试', 'RATE_LIMITED', 429);
+  }
+
   factory ServerException.fromStatusCode(int statusCode) {
+    if (statusCode == 429) {
+      return ServerException.rateLimited();
+    }
     return ServerException(
       '服务器错误: $statusCode',
       'SERVER_ERROR',
@@ -108,7 +117,10 @@ class ServerException extends AppException {
 ///
 /// 数据解析错误、缓存错误等
 class DataException extends AppException {
-  const DataException(super.message, [super.code]);
+  const DataException(super.message, [String? super.code]);
+
+  @override
+  String? get code => super.code as String?;
 
   factory DataException.parseError() {
     return const DataException('数据解析失败', 'PARSE_ERROR');
@@ -133,7 +145,10 @@ class DataException extends AppException {
 ///
 /// 数据库操作、文件读写等错误
 class StorageException extends AppException {
-  const StorageException(super.message, [super.code]);
+  const StorageException(super.message, [String? super.code]);
+
+  @override
+  String? get code => super.code as String?;
 
   factory StorageException.databaseError() {
     return const StorageException('数据库操作失败', 'DATABASE_ERROR');
@@ -158,7 +173,10 @@ class StorageException extends AppException {
 ///
 /// 歌单不存在、已在收藏中等业务规则违反
 class BusinessException extends AppException {
-  const BusinessException(super.message, [super.code]);
+  const BusinessException(super.message, [String? super.code]);
+
+  @override
+  String? get code => super.code as String?;
 
   factory BusinessException.playlistNotFound() {
     return const BusinessException('歌单不存在', 'PLAYLIST_NOT_FOUND');
@@ -187,7 +205,10 @@ class BusinessException extends AppException {
 ///
 /// 输入参数验证失败、格式错误等
 class ValidationException extends AppException {
-  const ValidationException(super.message, [super.code]);
+  const ValidationException(super.message, [String? super.code]);
+
+  @override
+  String? get code => super.code as String?;
 
   factory ValidationException.invalidInput() {
     return const ValidationException('输入无效', 'INVALID_INPUT');
@@ -217,50 +238,5 @@ class ValidationException extends AppException {
       '$fieldName 格式不正确',
       'INVALID_FORMAT',
     );
-  }
-}
-
-// ==================== API 响应异常 ====================
-
-/// API 响应异常
-///
-/// 从后端返回的错误响应创建的异常
-class ApiServerException extends ServerException {
-  const ApiServerException(super.message, [super.code, super.statusCode]);
-
-  /// 从 API 响应创建异常
-  /// [response] 后端返回的 error 字段
-  /// [statusCode] HTTP 状态码
-  factory ApiServerException.fromResponse({
-    required String error,
-    required int statusCode,
-    String? code,
-  }) {
-    return ApiServerException(
-      error,
-      code ?? 'API_ERROR',
-      statusCode,
-    );
-  }
-
-  /// 从后端错误码映射到异常
-  factory ApiServerException.fromErrorCode(String errorCode) {
-    switch (errorCode) {
-      case 'INVALID_TOKEN':
-      case 'TOKEN_EXPIRED':
-        return const ApiServerException('登录已过期', 'TOKEN_EXPIRED', 401);
-      case 'NOT_LOGGED_IN':
-        return const ApiServerException('请先登录', 'NOT_LOGGED_IN', 401);
-      case 'FORBIDDEN':
-        return const ApiServerException('无权限访问', 'FORBIDDEN', 403);
-      case 'NOT_FOUND':
-        return const ApiServerException('资源不存在', 'NOT_FOUND', 404);
-      case 'VALIDATION_ERROR':
-        return const ApiServerException('参数验证失败', 'VALIDATION_ERROR', 400);
-      case 'RATE_LIMITED':
-        return const ApiServerException('请求过于频繁', 'RATE_LIMITED', 429);
-      default:
-        return const ApiServerException('服务器错误', 'SERVER_ERROR', 500);
-    }
   }
 }

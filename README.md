@@ -68,7 +68,7 @@
 1. 打开 [Releases](https://github.com/plankton12138/ListenVision_app/releases) 下载最新 APK。
 2. 在手机上允许安装未知来源应用后安装，要求 Android 7.0 及以上。
 
-> 当前安装包沿用开发签名，正式分发前需要配置生产签名。
+> 当前未配置 `frontend_flutter/android/key.properties` 时会自动回退为开发签名以方便本地和 CI 构建；正式分发前可配置 `key.properties` 启用生产签名。
 
 ### Windows
 
@@ -83,13 +83,15 @@ Web 版可以构建为静态站点部署，但浏览器无法访问本地文件�
 环境要求：
 
 - Flutter 3.41 及以上（Dart 3.11 及以上）。
-- 可选：安装 FFmpeg 并确保命令行可调用，用于桌面端格式转换。
+- 技术栈：Riverpod 3（`Notifier` / `AsyncNotifier`）、`media_kit`、`sqflite` / `sqflite_common_ffi`、`go_router`。
+- 可选：安装系统 `ffmpeg` 并确保命令行可调用，用于桌面端音频格式转换。
 
 ```bash
 git clone https://github.com/plankton12138/ListenVision_app.git
 cd ListenVision_app/frontend_flutter
 
 flutter pub get
+dart run build_runner build --delete-conflicting-outputs  # 修改 Freezed / Riverpod 注解后运行
 flutter run          # 连接设备或模拟器后启动
 
 # 构建

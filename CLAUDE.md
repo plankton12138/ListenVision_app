@@ -6,31 +6,31 @@
 
 ## 开发环境
 
-| 项目 | 版本 |
+| 项目 | 说明 |
 |------|------|
-| OS | Windows 11 25H2 |
-| Shell | PowerShell（优先用 PowerShell 命令） |
-| Flutter | 3.41.9 (Dart 3.11.5) |
+| Flutter / Dart | Flutter 3.41+ / Dart 3.11+（CI 使用 Flutter 3.41.9） |
+| 目标平台 | Android（minSdk 24）、Windows / Linux / macOS、Web（功能受限） |
+| 桌面端可选依赖 | 系统 `ffmpeg`（命令行可调用，用于桌面端 M4A → MP3 格式转换） |
 
 ---
 
 ## 项目结构
 
 ```
-listen-vision-audio-app/
-├── references/                    # 参考文档
-│   ├── bilibili-API-collect/     # B站API文档（本地克隆）
-│   └── riverpod/                 # Riverpod官方文档（本地克隆）
-└── frontend_flutter/              # Flutter 前端（纯前端架构）
+ListenVision_app/
+├── docs/                          # 项目文档与开发规范
+│   ├── PRD.md                     # 产品需求文档
+│   └── guides/                    # 开发指南（Riverpod、日志、注释、测试）
+└── frontend_flutter/              # Flutter 客户端（纯前端本地架构）
     └── lib/
-        ├── core/                  # 基础设施（常量、网络、存储）
-        ├── models/                # 数据模型（实体）
-        ├── data/                  # 数据层（DAO、Repository）
-        ├── services/              # 有状态服务（播放器、B站API、认证）
-        └── presentation/          # UI 层（ViewModel、View、Widget）
+        ├── core/                  # 基础设施（常量、错误、网络、存储、工具）
+        ├── models/                # 数据模型（Freezed / 实体）
+        ├── data/                  # 数据层（SQLite DAO、Repository、repository_providers）
+        ├── services/              # 有状态服务（media_kit 播放、B站 API、下载、系统 FFmpeg、扫描）
+        └── presentation/          # UI 层（go_router 路由、ViewModel、View、Widget）
 ```
 
-> **无后端架构**：App 直接调用 B站 REST API，所有数据存储在本地 SQLite。
+> **纯本地无后端架构**：无需注册/登录，无自建后端服务器。App 直接调用 B 站公开 REST API，所有歌单、收藏、历史与下载状态均存储在本地 SQLite。
 
 ---
 
@@ -41,14 +41,10 @@ listen-vision-audio-app/
 - 🔍 搜索内容 → `Grep` 工具
 - 📁 查找文件 → `Glob` 工具
 
-### 外部工具限制
-- **使用前必须询问**：WebSearch, WebFetch, MCP 工具
-- **优先使用**：本地文档、本地代码、`references/bilibili-API-collect`
-
 ### 回答风格
-- 优先展示设计思路，而非完整代码
+- 优先展示设计思路，而非大段贴代码
 - 指向核心代码位置 (`file_path:line_number`)
-- 先讲"为什么"，再讲"如何实现"
+- 先讲“为什么”，再讲“如何实现”
 
 ### 计划制定规范
 
@@ -57,76 +53,77 @@ listen-vision-audio-app/
 | 文件路径必须具体 | 所有修改/新建的文件必须标注完整路径 |
 | 新建目录需提醒 | 涉及新建目录时必须明确提醒用户确认 |
 | 优先扩展现有文件 | 功能扩展优先在现有文件中添加，而非新建 |
-| providers.dart 不存实现 | `presentation/providers.dart` 仅用于导出 |
+| providers.dart 不存实现 | `presentation/providers.dart` 仅用于导出，DAO/Repository Provider 统一定义在 `data/repositories/repository_providers.dart` |
 
-**原则**：不要新建目录，优先扩展现有文件。
+**原则**：不要随意新建目录，优先扩展现有文件。
 
 ---
 
 ## 日志位置
 
-| 类型 | 位置 |
+| 平台 | 位置 |
 |------|------|
-| 前端 | `C:\Users\<用户>\Documents\logs\` |
+| Windows | `C:\Users\<用户>\Documents\logs\` |
+| Android / Linux / macOS | 应用文档目录（`getApplicationDocumentsDirectory()`）下的 `logs/` |
+| Web | 仅控制台输出 |
 
 ---
 
 ## 常用命令
 
-### 前端
 ```bash
 cd frontend_flutter
-flutter pub get                 # 安装依赖
-flutter run                     # 运行
-flutter analyze                 # 静态分析
-flutter test                    # 测试
-dart run build_runner build --delete-conflicting-outputs  # 代码生成
+flutter pub get                                           # 安装依赖
+dart run build_runner build --delete-conflicting-outputs  # 生成 Freezed / JSON / Riverpod 代码
+flutter run                                               # 运行
+flutter analyze                                           # 静态分析
+flutter test                                              # 单元测试 / Widget 测试
 ```
 
 ---
 
 ## 架构设计
 
-### 分层架构 (MVVM + Riverpod)
+### 分层架构 (MVVM + Riverpod 3)
 
 ```
-┌─────────────────────────────────────────────────┐
-│  Views / Widgets                                │  ← 纯 UI 渲染
-├─────────────────────────────────────────────────┤
-│  ViewModels (Riverpod StateNotifier)            │  ← 状态管理、业务逻辑
-├─────────────────────────────────────────────────┤
-│  Services                                       │  ← 有状态服务（播放器）
-├─────────────────────────────────────────────────┤
-│  Data (Repository, DAO, API Client)             │  ← 数据访问
-├─────────────────────────────────────────────────┤
-│  Models (Entity, DTO)                           │  ← 数据模型
-└─────────────────────────────────────────────────┘
+┌──────────────────────────────────────────────────────────┐
+│  Views / Widgets                                         │  ← 纯 UI 渲染（ConsumerWidget / ConsumerStatefulWidget）
+├──────────────────────────────────────────────────────────┤
+│  ViewModels (Riverpod 3 Notifier / AsyncNotifier)        │  ← 状态管理、业务逻辑（@riverpod 代码生成）
+├──────────────────────────────────────────────────────────┤
+│  Services                                                │  ← 有状态服务（media_kit 播放、B站 API、下载、系统 FFmpeg）
+├──────────────────────────────────────────────────────────┤
+│  Data (Repository, SQLite DAO, DioClient)                │  ← 本地持久化与数据访问
+├──────────────────────────────────────────────────────────┤
+│  Models (Freezed / Entity)                               │  ← 不可变数据模型
+└──────────────────────────────────────────────────────────┘
 ```
 
 ### 核心原则
 
-1. **分层解耦**：ViewModel 不直接依赖第三方库，通过 Service 层封装
-2. **单向数据流**：UI → ViewModel → Service → 底层库
-3. **本地优先**：所有数据存储在本地 SQLite，无云端同步
+1. **分层解耦**：ViewModel 不直接依赖底层第三方播放库，通过 `AudioPlayerService` 等 Service 层封装
+2. **单向数据流**：UI → ViewModel (`Notifier` / `AsyncNotifier`) → Service / Repository → 底层库 / SQLite
+3. **本地优先、无账号**：无云端同步与登录依赖，所有用户数据存储在本地 SQLite 与 `SharedPreferences`
+4. **生命周期安全**：异步操作 `await` 后更新状态前必须检查 `ref.mounted` / `mounted`，并在 `ref.onDispose` 中释放订阅与资源
 
 ### Service 层封装规范
 
-Service 层负责封装第三方库细节，ViewModel 只依赖抽象接口：
+Service 层负责封装第三方库细节（例如 `media_kit`），ViewModel 只依赖抽象接口与抽象状态：
 
 ```dart
-// ✅ 正确：Service 定义抽象状态枚举
-enum AudioPlaybackState { playing, paused, stopped, completed, idle }
+// ✅ 正确：Service 定义抽象状态枚举，封装 media_kit Player 细节
+enum AudioPlaybackState { idle, loading, playing, paused, completed, error }
 
-// Service 提供转换流
-Stream<AudioPlaybackState> get playbackStateStream =>
-    _player.onPlayerStateChanged.map(_convertPlayerState);
+// Service 暴露转换后的流
+Stream<AudioPlaybackState> get playbackStateStream => _stateController.stream;
 
-// ViewModel 使用抽象状态
+// ViewModel 只消费抽象状态
 void _onPlayerStateChanged(AudioPlaybackState state) { ... }
 
-// ❌ 错误：ViewModel 直接依赖第三方库
-import 'package:audioplayers/audioplayers.dart';
-if (playerState == PlayerState.playing) { ... }
+// ❌ 错误：ViewModel 直接依赖底层 media_kit 实现
+import 'package:media_kit/media_kit.dart';
+final player = Player();
 ```
 
 ---
@@ -134,39 +131,28 @@ if (playerState == PlayerState.playing) { ... }
 ## 代码规范
 
 ### 日志记录
-- **前端**：AppLogger 单例（DEBUG/INFO/WARN/ERROR 四级）
+- 使用 `AppLogger` 单例（`DEBUG` / `INFO` / `WARN` / `ERROR` 四级）
 
 ### 开发原则
-1. 所有用户操作必须记录日志
-2. 关键业务流程必须有开始/结束日志
-3. 禁止提交临时调试代码（console.log）和 TODO 注释
-4. 敏感信息（password/token）必须脱敏处理
-
----
-
-## 认证架构
-
-B站 QR 码登录（可选），Cookie 加密存储在 `flutter_secure_storage`。无需注册/登录，全部功能本地可用。
-
----
-
-## 第三方平台 API 文档
-
-### B站python库
-**优先使用本地文档** `\references\bilibili-api-python
+1. 关键用户操作与核心业务流程记录清晰日志（开始/结束/异常）
+2. 禁止提交临时调试打印代码与遗留 TODO 占位逻辑
+3. 敏感信息（URL 签名参数、Token 等）必须脱敏处理
+4. 移动端与桌面端下载差异：`FfmpegService` 仅在桌面端调用系统 `ffmpeg` 做格式转换，移动端直接保存 M4A 原始音频
 
 ---
 
 ## 相关文档
 
-- 📄 [Riverpod 使用指南](docs\guides\RIVERPOD_GUIDE.md)
-- 📄 [日志记录规范](docs\guides\LOGGING_STANDARDS.md)
-- 📄 [代码注释规范](docs\guides\CODE_COMMENT_STANDARDS.md)
+- 📄 [Riverpod 3 使用指南](docs/guides/RIVERPOD_GUIDE.md)
+- 📄 [日志记录规范](docs/guides/LOGGING_STANDARDS.md)
+- 📄 [代码注释规范](docs/guides/CODE_COMMENT_STANDARDS.md)
+- 📄 [项目 PRD](docs/PRD.md)
 
 ---
 
 ## 架构决策记录
 
-- **[2026-05-18]** 删除 Python 后端，纯前端架构：BilibiliApiService 直连 B站 REST API，BilibiliAuthService 管理 QR 码登录，FfmpegService (ffmpeg_kit_flutter) 音频格式转换。
-- **[2026-03-22]** 播放器架构重构：定义 `AudioPlaybackState` 抽象枚举，Service 层封装 audioplayers 库细节，ViewModel 只依赖抽象状态。
-- **[2026-02-16]** 文件完整性检测：启动扫描 + 30分钟轮询 + 播放前验证的三层机制（`DownloadIntegrityService`）。
+- **[2026-05-20]** 音频引擎迁移至 `media_kit`（`libmpv`）：支持自定义 HTTP 请求头绕过 B 站 CDN 403，并改善 Windows 桌面端线程安全性。
+- **[2026-05-18]** 确立纯前端本地无登录架构：移除后端服务器与账号登录，由 `BilibiliApiService` 直连 B 站公开 REST API，桌面端 `FfmpegService` 调用系统 `ffmpeg` 执行格式转换（不使用 `ffmpeg_kit_flutter`），所有业务数据存储于本地 SQLite。
+- **[2026-03-22]** 播放器分层封装：定义 `AudioPlaybackState` 抽象枚举，由 `AudioPlayerService` 隔离底层播放库细节，ViewModel 仅依赖抽象状态。
+- **[2026-02-16]** 文件完整性检测：启动扫描 + 30 分钟轮询 + 播放前验证的三层机制（`DownloadIntegrityService`）。

@@ -1,13 +1,13 @@
-# Riverpod 使用指南
+# Riverpod 3 使用指南
 
-> 本文档基于 [Riverpod 官方仓库](../references/riverpod) 的最新文档整理，适用于 ListenVision 项目。
+> 本文档面向 ListenVision 项目，基于 **Riverpod 3**（`flutter_riverpod: ^3.1.0` + `riverpod_annotation: ^4.0.0`）的 `Notifier` / `AsyncNotifier` 与代码生成模式整理。
 
 ## 目录
 
 1. [快速参考](#快速参考)
 2. [代码生成模式](#代码生成模式)
 3. [Provider 类型](#provider-类型)
-4. [StateNotifier 模式](#statenotifier-模式)
+4. [Notifier 与 AsyncNotifier 模式](#notifier-与-asyncnotifier-模式)
 5. [最佳实践](#最佳实践)
 6. [常见问题](#常见问题)
 
@@ -19,174 +19,193 @@
 
 | 概念 | 说明 |
 |------|------|
-| `Provider` | 共享状态的访问点，类似不可变全局变量 |
-| `Ref` | Provider 内部使用的对象，用于读取其他 provider 或监听生命周期 |
-| `WidgetRef` | Widget 中使用的 ref，通过 `ref.watch/read` 访问 provider |
-| `ConsumerWidget` | 使用 ref 的无状态 Widget |
-| `ConsumerStatefulWidget` | 使用 ref 的有状态 Widget |
+| `Provider` | 只读依赖或派生状态的访问点（如 DAO、Repository、Service） |
+| `Notifier` / `AsyncNotifier` | Riverpod 3 推荐的可变同步/异步状态控制器（替代旧版 `StateNotifier`） |
+| `Ref` | Provider 内部使用的引用对象，用于 `watch` / `read` 其他 Provider 以及管理生命周期（`onDispose`、`mounted`） |
+| `WidgetRef` | Widget 中使用的引用对象，通过 `ref.watch` / `ref.read` / `ref.listen` 访问 Provider |
+| `ConsumerWidget` | 使用 `WidgetRef` 的无状态 Widget |
+| `ConsumerStatefulWidget` | 使用 `WidgetRef` 的有状态 Widget |
 
-### 读取状态
+### 读取与监听状态
 
 ```dart
-// 监听状态变化，重建 widget
-final state = ref.watch(myProvider);
+// 监听状态变化，状态变化时重建 Widget
+final state = ref.watch(playbackViewModelProvider);
 
-// 读取一次，不监听变化
-final value = ref.read(myProvider);
+// 精细监听某个字段，减少不必要的 Widget 重建（推荐）
+final isPlaying = ref.watch(
+  playbackViewModelProvider.select((s) => s.isPlaying),
+);
 
-// 获取 notifier（用于调用方法）
-final notifier = ref.read(myProvider.notifier);
+// 读取一次，不建立订阅（适用于事件回调、initState 等）
+final trackDao = ref.read(trackDaoProvider);
+
+// 获取 Notifier 实例以调用业务方法
+final notifier = ref.read(playbackViewModelProvider.notifier);
+await notifier.pause();
 ```
 
 ---
 
 ## 代码生成模式
 
-项目使用 `riverpod_generator` 通过注解自动生成 provider 代码。
+项目使用 `riverpod_generator` 配合 `@riverpod` / `@Riverpod(keepAlive: true)` 注解生成 Provider 代码。
 
-### 安装依赖
+### 项目依赖版本
 
 ```yaml
 dependencies:
-  flutter_riverpod: ^2.x
-  riverpod_annotation: ^2.x
+  flutter_riverpod: ^3.1.0
+  riverpod_annotation: ^4.0.0
 
 dev_dependencies:
-  build_runner: ^2.x
-  riverpod_generator: ^2.x
-  riverpod_lint: ^2.x
+  build_runner: ^2.4.13
+  riverpod_generator: ^4.0.0
+  riverpod_lint: ^3.1.0
 ```
 
 ### 定义 Provider
 
 ```dart
-import 'package:riverpod_annotation/riverpod_annotation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:riverpod_annotation/riverpod_annotation.dart';
 
-part 'my_file.g.dart';
+part 'my_feature.g.dart';
 
-// 1. 简单 Provider
+// 1. 简单函数式 Provider（注意参数类型统一使用 Ref，而非已废弃的 *Ref）
 @riverpod
-String appName(Ref ref) => 'ListenVision';
+String appTitle(Ref ref) => 'ListenVision';
+// 使用: ref.watch(appTitleProvider)
 
-// 使用: ref.watch(appNameProvider)
-
-// 2. 带参数的 Provider (自动 family)
+// 2. 带参数的异步 Provider（自动生成 family）
 @riverpod
-Future<List<Audio>> fetchAudios(Ref ref, {required String keyword, int page = 1}) async {
-  final api = ref.watch(apiClientProvider);
-  return api.search(keyword, page);
+Future<List<Audio>> searchAudios(
+  Ref ref, {
+  required String keyword,
+  int page = 1,
+}) async {
+  final api = ref.watch(bilibiliApiServiceProvider);
+  return api.search(keyword: keyword, page: page);
 }
+// 使用: ref.watch(searchAudiosProvider(keyword: 'music', page: 1))
 
-// 使用: ref.watch(fetchAudiosProvider(keyword: 'music', page: 1))
-
-// 3. StateNotifier Provider
-@riverpod
-class Auth extends _$Auth {
+// 3. 同步 Notifier（全局常驻状态加 keepAlive: true）
+@Riverpod(keepAlive: true)
+class ThemeViewModel extends _$ThemeViewModel {
   @override
-  AuthState build() => const AuthState.initial();
+  AppThemeMode build() {
+    final storage = ref.watch(sharedStorageServiceProvider);
+    return AppThemeMode.fromName(storage.getString('app_theme_mode'));
+  }
 
-  Future<void> login(String email, String password) async {
-    state = const AuthState.loading();
-    // ...
+  Future<void> setTheme(AppThemeMode mode) async {
+    state = mode;
+    await ref.read(sharedStorageServiceProvider).setString(
+          'app_theme_mode',
+          mode.name,
+        );
   }
 }
-
-// 使用: ref.watch(authProvider) / ref.read(authProvider.notifier).login(...)
+// 使用: ref.watch(themeViewModelProvider) / ref.read(themeViewModelProvider.notifier).setTheme(...)
 ```
 
 ### 运行代码生成
 
 ```bash
-# 一次性生成
-flutter pub run build_runner build --delete-conflicting-outputs
+cd frontend_flutter
 
-# 监听模式（开发时推荐）
-flutter pub run build_runner watch
+# 一次性生成（推荐）
+dart run build_runner build --delete-conflicting-outputs
+
+# 监听模式（开发时实时重新生成）
+dart run build_runner watch --delete-conflicting-outputs
 ```
 
 ---
 
 ## Provider 类型
 
-### @riverpod 注解自动推断类型
+### `@riverpod` 注解自动推断类型
 
-| 函数返回类型 | 生成的 Provider 类型 | 说明 |
-|-------------|---------------------|------|
-| `T` | `Provider<T>` | 不可变值 |
-| `Future<T>` | `FutureProvider<T>` | 异步值 |
-| `Stream<T>` | `StreamProvider<T>` | 流 |
-| `StateNotifier<T>` | 使用 `@riverpod class` | 可变状态 |
+| 声明方式 | 生成的 Provider 类型 | 适用场景 |
+|----------|----------------------|----------|
+| `@riverpod T fn(Ref ref)` | `Provider<T>` | 不可变值、Service、派生计算 |
+| `@riverpod Future<T> fn(Ref ref)` | `FutureProvider<T>` | 一次性异步查询 |
+| `@riverpod Stream<T> fn(Ref ref)` | `StreamProvider<T>` | 实时数据流（如下载进度流） |
+| `@riverpod class X extends _$X` (`T build()`) | `NotifierProvider<X, T>` | 同步可变状态与业务 ViewModel |
+| `@riverpod class X extends _$X` (`Future<T> build()`) | `AsyncNotifierProvider<X, T>` | 需异步初始化/加载的 ViewModel |
 
-### StateNotifier 类定义
+> 默认情况下 `@riverpod` 启用 autoDispose；对于播放器、队列、主题、网络状态等全局状态，使用 `@Riverpod(keepAlive: true)`。
+
+---
+
+## Notifier 与 AsyncNotifier 模式
+
+### 1. 同步 Notifier + Freezed State
 
 ```dart
+// 1. 使用 Freezed 定义不可变 State
+@freezed
+abstract class ExampleState with _$ExampleState {
+  const factory ExampleState({
+    @Default(false) bool isLoading,
+    @Default([]) List<Audio> items,
+    String? errorMessage,
+  }) = _ExampleState;
+}
+
+// 2. 使用 @riverpod class（Riverpod 3 Notifier）管理状态
 @riverpod
-class MyNotifier extends _$MyNotifier {
+class ExampleViewModel extends _$ExampleViewModel {
   @override
-  MyState build() {
-    // 初始化状态
-    return MyState.initial();
+  ExampleState build() {
+    ref.onDispose(() {
+      // 取消订阅、定时器或 CancelToken
+    });
+    return const ExampleState();
   }
 
-  // 修改状态的方法
-  void updateValue(String newValue) {
-    state = state.copyWith(value: newValue);
-  }
-
-  Future<void> fetchData() async {
-    state = state.copyWith(isLoading: true);
+  Future<void> load(String keyword) async {
+    state = state.copyWith(isLoading: true, errorMessage: null);
     try {
-      final data = await _service.fetch();
-      state = state.copyWith(data: data, isLoading: false);
+      final api = ref.read(bilibiliApiServiceProvider);
+      final items = await api.search(keyword: keyword);
+      if (!ref.mounted) return;
+      state = state.copyWith(items: items, isLoading: false);
     } catch (e) {
-      state = state.copyWith(error: e.toString(), isLoading: false);
+      if (!ref.mounted) return;
+      state = state.copyWith(errorMessage: e.toString(), isLoading: false);
     }
   }
 }
 ```
 
----
-
-## StateNotifier 模式
-
-### 项目中的实现模式
+### 2. 异步 AsyncNotifier（如收藏、歌单列表）
 
 ```dart
-// 1. 定义 State (使用 freezed)
-@freezed
-class PlayerState with _$PlayerState {
-  const factory PlayerState({
-    PlayableAudio? currentPlayable,
-    @Default(false) bool isPlaying,
-    @Default(Duration.zero) Duration position,
-    Duration? duration,
-  }) = _PlayerState;
-}
-
-// 2. 定义 ViewModel (StateNotifier)
-class PlayerViewModel extends StateNotifier<PlayerState> {
-  final AudioPlayerService _service;
-
-  PlayerViewModel(this._service) : super(const PlayerState()) {
-    _init();
+@Riverpod(keepAlive: true)
+class FavoriteTracks extends _$FavoriteTracks {
+  @override
+  Future<Set<String>> build() async {
+    final trackDao = ref.watch(trackDaoProvider);
+    final tracks = await trackDao.getFavoriteTracks();
+    return tracks.map((t) => t.sourceId).toSet();
   }
 
-  void _init() {
-    // 初始化逻辑
-  }
+  Future<bool> toggle(String sourceId) async {
+    final repo = ref.read(trackRepositoryProvider);
+    final isFavorite = await repo.toggleFavorite(sourceId);
+    if (!ref.mounted) return isFavorite;
 
-  Future<void> play() async {
-    await _service.play();
-    state = state.copyWith(isPlaying: true);
+    final current = Set<String>.from(state.value ?? const <String>{});
+    if (isFavorite) {
+      current.add(sourceId);
+    } else {
+      current.remove(sourceId);
+    }
+    state = AsyncData(current);
+    return isFavorite;
   }
-}
-
-// 3. 定义 Provider
-@riverpod
-PlayerViewModel playerViewModel(PlayerViewModelRef ref) {
-  final service = ref.watch(audioPlayerServiceProvider);
-  return PlayerViewModel(service);
 }
 ```
 
@@ -194,167 +213,133 @@ PlayerViewModel playerViewModel(PlayerViewModelRef ref) {
 
 ## 最佳实践
 
-### 1. Provider 命名规范
+### 1. 统一的 Provider 定义与导出位置
 
-```dart
-// Service: 小驼峰 + Service
-@riverpod
-AudioPlayerService audioPlayerService(AudioPlayerServiceRef ref) {
-  return AudioPlayerService();
-}
-
-// ViewModel: 小驼峰 + ViewModel
-@riverpod
-PlayerViewModel playerViewModel(PlayerViewModelRef ref) {
-  return PlayerViewModel(ref.watch(audioPlayerServiceProvider));
-}
-
-// 衍生值: 描述性名称
-@riverpod
-bool isLoggedIn(IsLoggedInRef ref) {
-  return ref.watch(authViewModelProvider).isLoggedIn;
-}
-```
+- **DAO & Repository Provider**：统一定义在 `frontend_flutter/lib/data/repositories/repository_providers.dart`（如 `appDatabaseProvider`、`trackDaoProvider`、`trackRepositoryProvider`、`playlistRepositoryProvider`、`playHistoryRepositoryProvider`、`downloadRepositoryProvider`、`localMusicRepositoryProvider`、`sharedStorageServiceProvider`），禁止在各 ViewModel 中重复声明同名 Provider。
+- **UI 层导出入口**：`frontend_flutter/lib/presentation/providers.dart` 仅做 `export`，不编写 Provider 实现。
 
 ### 2. 依赖注入
 
 ```dart
-// 正确：通过 ref.watch 注入依赖
+// ✅ 正确：在 build() 中通过 ref.watch 注入依赖，便于单元测试 override
 @riverpod
-PlaylistViewModel playlistViewModel(PlaylistViewModelRef ref) {
-  final repository = ref.watch(playlistRepositoryProvider);
-  final storage = ref.watch(sharedStorageServiceProvider);
-  return PlaylistViewModel(repository: repository, storage: storage);
+class PlaylistList extends _$PlaylistList {
+  @override
+  Future<List<Playlist>> build() async {
+    final repository = ref.watch(playlistRepositoryProvider);
+    return repository.getAllPlaylists();
+  }
 }
 
-// 错误：直接 new 创建依赖
-@riverpod
-PlaylistViewModel playlistViewModel(PlaylistViewModelRef ref) {
-  return PlaylistViewModel(
-    repository: PlaylistRepository(), // ❌ 无法 mock 测试
-  );
-}
+// ❌ 错误：直接 new 具体实现或硬编码单例，导致无法 Mock 测试
+final repository = PlaylistRepository();
 ```
 
-### 3. 生命周期管理
+### 3. 生命周期与 `ref.mounted` 防护
 
 ```dart
 @riverpod
-class MyNotifier extends _$MyNotifier {
+class HistoryViewModel extends _$HistoryViewModel {
+  StreamSubscription<void>? _sub;
+
   @override
-  MyState build() {
-    // ref.onDispose 在 provider 销毁时调用
+  HistoryState build() {
+    final repo = ref.watch(playHistoryRepositoryProvider);
+    _sub = repo.watchHistory().listen((_) => refresh());
+
     ref.onDispose(() {
-      // 清理资源：关闭 stream、取消订阅等
-      _controller.close();
-      _subscription.cancel();
+      _sub?.cancel();
+      _sub = null;
     });
 
-    return MyState.initial();
+    return const HistoryState();
+  }
+
+  Future<void> refresh() async {
+    final items = await ref.read(playHistoryRepositoryProvider).getHistory();
+    // 任何 await 之后写 state 前必须检查 ref.mounted
+    if (!ref.mounted) return;
+    state = state.copyWith(items: items);
   }
 }
 ```
 
-### 4. 读取其他 Provider
+### 4. `ref.watch`、`ref.read` 与 `ref.listen` 分工
 
-```dart
-@riverpod
-Future<List<Audio>> searchAudios(SearchAudiosRef ref, {required String keyword}) async {
-  // 方式1: 监听依赖变化（推荐）
-  final api = ref.watch(apiClientProvider);
-
-  // 方式2: 读取一次（不监听变化）
-  final token = ref.read(authTokenProvider);
-
-  return api.search(keyword);
-}
-```
+- `ref.watch(...)`：**仅**在 `build()` 中使用，用于声明响应式依赖；优先配合 `.select(...)` 降低重建范围。
+- `ref.read(...)`：在按钮回调、Notifier 业务方法、`initState` 等一次性读取场景使用，**禁止**在异步业务方法内调用 `ref.watch`。
+- `ref.listen(...)`：用于副作用（弹 SnackBar、同步系统通知、记录日志），不触发 Widget 重建。
 
 ---
 
 ## 常见问题
 
-### Q: 如何处理 AsyncValue？
+### Q: 如何处理 `AsyncValue`？
 
 ```dart
-class MyWidget extends ConsumerWidget {
+class PlaylistListView extends ConsumerWidget {
+  const PlaylistListView({super.key});
+
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final asyncValue = ref.watch(fetchProductsProvider);
+    final asyncPlaylists = ref.watch(playlistListProvider);
 
-    return asyncValue.when(
-      loading: () => CircularProgressIndicator(),
-      error: (err, stack) => Text('Error: $err'),
-      data: (products) => ListView.builder(
-        itemCount: products.length,
-        itemBuilder: (context, index) => Text(products[index].name),
+    return asyncPlaylists.when(
+      loading: () => const Center(child: CircularProgressIndicator()),
+      error: (err, stack) => Center(child: Text('加载失败: $err')),
+      data: (playlists) => ListView.builder(
+        itemCount: playlists.length,
+        itemBuilder: (context, index) => Text(playlists[index].name),
       ),
     );
   }
 }
 ```
 
-### Q: 如何在回调中读取 Provider？
+### Q: 为什么不再使用 `StateNotifier` 和 `*Ref` 类型？
+
+Riverpod 3 已全面以 `Notifier` / `AsyncNotifier` 取代 `StateNotifier`，并且函数式 `@riverpod` 统一接收 `Ref` 参数，不再生成或使用 `MyProviderRef` 类型：
 
 ```dart
-onPressed: () {
-  // 错误：不能在回调中使用 ref.watch
-  // final value = ref.watch(myProvider);
+// ❌ 已废弃写法（Riverpod 2）
+// class MyViewModel extends StateNotifier<MyState> { ... }
+// @riverpod
+// AudioPlayerService audioPlayerService(AudioPlayerServiceRef ref) => ...;
 
-  // 正确：使用 ref.read
-  final notifier = ref.read(myProvider.notifier);
-  notifier.doSomething();
+// ✅ 推荐写法（Riverpod 3）
+@riverpod
+AudioPlayerService audioPlayerService(Ref ref) {
+  final service = AudioPlayerService();
+  ref.onDispose(service.dispose);
+  return service;
 }
 ```
 
-### Q: @riverpod 注解的函数参数规则
+### Q: 修改注解后报错找不到 `.g.dart` 或字段不匹配？
 
-```dart
-// 第一个参数必须是 Ref
-@riverpod
-String myFunction(Ref ref, {required int id, String name = ''}) {
-  // Ref 后可以有任意多个参数
-  // 支持命名参数、可选参数、默认值
-  return 'value';
-}
+在 `frontend_flutter/` 目录下重新运行代码生成即可：
 
-// 生成的 provider: myFunctionProvider(id: 1, name: 'test')
-```
-
-### Q: Deprecated 警告
-
-```dart
-// 这些类型已废弃，改用 Ref
-// ❌ AudioPlayerServiceRef, PlayerViewModelRef
-// ✅ 直接使用 Ref
-
-@riverpod
-AudioPlayerService audioPlayerService(Ref ref) {  // ✅
-  return AudioPlayerService();
-}
+```bash
+dart run build_runner build --delete-conflicting-outputs
 ```
 
 ---
 
-## 参考文档
+## 参考资料
 
-| 文档 | 路径 |
-|------|------|
-| Riverpod 官方文档 | `references/riverpod/` |
-| Providers 详解 | `references/riverpod/packages/flutter_riverpod/dartdoc/providers.md` |
-| Notifiers 详解 | `references/riverpod/packages/flutter_riverpod/dartdoc/notifiers.md` |
-| Generator 文档 | `references/riverpod/packages/riverpod_generator/README.md` |
-| 在线文档 | https://riverpod.dev |
+- Riverpod 官方文档：https://riverpod.dev
 
 ---
 
 ## 项目示例
 
-查看项目中已实现的 ViewModels：
+查看项目中已实现的典型 ViewModel：
 
 | 文件 | 说明 |
 |------|------|
-| [lib/presentation/viewmodels/auth/auth_viewmodel.dart](../frontend_flutter/lib/presentation/viewmodels/auth/auth_viewmodel.dart) | 认证状态管理 |
-| [lib/presentation/viewmodels/player/player_viewmodel.dart](../frontend_flutter/lib/presentation/viewmodels/player/player_viewmodel.dart) | 播放器控制 |
-| [lib/presentation/viewmodels/player/queue_viewmodel.dart](../frontend_flutter/lib/presentation/viewmodels/player/queue_viewmodel.dart) | 播放队列 |
-| [lib/presentation/viewmodels/player/metadata_viewmodel.dart](../frontend_flutter/lib/presentation/viewmodels/player/metadata_viewmodel.dart) | 元数据加载 |
+| [playback_viewmodel.dart](../../frontend_flutter/lib/presentation/viewmodels/player/playback_viewmodel.dart) | 播放器核心状态与控制（`@Riverpod(keepAlive: true)` `Notifier`） |
+| [queue_viewmodel.dart](../../frontend_flutter/lib/presentation/viewmodels/player/queue_viewmodel.dart) | 播放队列与播放模式管理 |
+| [metadata_viewmodel.dart](../../frontend_flutter/lib/presentation/viewmodels/player/metadata_viewmodel.dart) | 曲目元数据与封面缓存加载 |
+| [favorite_tracks_notifier.dart](../../frontend_flutter/lib/presentation/viewmodels/library/favorite_tracks_notifier.dart) | 「我喜欢」收藏状态管理（`AsyncNotifier`） |
+| [playlist_viewmodel.dart](../../frontend_flutter/lib/presentation/viewmodels/library/playlist_viewmodel.dart) | 本地歌单列表管理 |
+| [theme_viewmodel.dart](../../frontend_flutter/lib/presentation/viewmodels/system/theme_viewmodel.dart) | 浅色 / 深色主题持久化与切换 |

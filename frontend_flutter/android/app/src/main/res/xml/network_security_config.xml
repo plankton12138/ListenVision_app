@@ -1,12 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <network-security-config>
-    <!-- 允许本地网络 HTTP 访问（开发环境） -->
+    <!-- 默认禁止明文 HTTP 流量 -->
+    <base-config cleartextTrafficPermitted="false" />
+    <!-- 仅允许本地回环地址使用明文 HTTP（本地调试） -->
     <domain-config cleartextTrafficPermitted="true">
         <domain includeSubdomains="false">127.0.0.1</domain>
         <domain includeSubdomains="false">localhost</domain>
-        <!-- 允许 192.168.x.x 本地网络 -->
-        <domain includeSubdomains="true">192.168.0.197</domain>
-        <!-- 允许远程测试服务器 HTTP 访问 -->
-        <domain includeSubdomains="false">123.56.225.108</domain>
     </domain-config>
 </network-security-config>

@@ -9,6 +9,7 @@ import 'package:flutter/foundation.dart'
 import '../core/utils/app_logger.dart';
 import '../core/utils/audio_metadata_helper.dart';
 import '../core/constants/playback_config.dart';
+import 'bilibili_headers.dart';
 
 /// 音频元数据结果
 ///
@@ -69,13 +70,22 @@ class MetadataResult {
 ///
 /// 注意：此服务仅封装元数据读取，不涉及业务逻辑。
 class MetadataService {
+  /// 默认封面缓存最大字节数（20 MB）
+  static const int defaultMaxCacheBytes = 20 * 1024 * 1024;
+
   // ==================== 私有字段 ====================
 
   /// Dio 实例（用于加载在线封面）
   final Dio _dio;
 
+  /// 是否由当前服务创建并拥有 Dio 实例
+  final bool _ownsDio;
+
   /// 封面缓存（URL -> Uint8List）
   final Map<String, Uint8List> _coverCache = {};
+
+  /// 当前封面缓存总字节数
+  int _currentCacheBytes = 0;
 
   /// 是否已销毁
   bool _disposed = false;
@@ -83,12 +93,17 @@ class MetadataService {
   /// 封面缓存最大数量
   final int maxCacheSize;
 
+  /// 封面缓存最大字节数
+  final int maxCacheBytes;
+
   // ==================== 构造函数 ====================
 
   MetadataService({
     Dio? dio,
     this.maxCacheSize = PlaybackConfig.maxCoverCacheSize,
-  }) : _dio = dio ?? DioClient.create(download: true) {
+    this.maxCacheBytes = defaultMaxCacheBytes,
+  }) : _dio = dio ?? DioClient.create(download: true),
+       _ownsDio = dio == null {
     AppLogger.debug('MetadataService', '服务已创建');
   }
 
@@ -130,9 +145,9 @@ class MetadataService {
         return _extractFromPath(filePath);
       }
 
-      // 使用 AudioMetadataHelper 读取元数据
+      // 使用 AudioMetadataHelper 异步读取元数据
       final helper = AudioMetadataHelper();
-      final result = helper.readMetadata(
+      final result = await helper.readMetadataAsync(
         filePath: filePath,
         fetchCover: fetchCover,
       );
@@ -252,26 +267,35 @@ class MetadataService {
     if (_disposed) return null;
     if (coverUrl.isEmpty) return null;
 
-    // 检查缓存
-    if (useCache && _coverCache.containsKey(coverUrl)) {
-      AppLogger.debug('MetadataService', '使用缓存封面: $coverUrl');
-      return _coverCache[coverUrl];
+    final normalizedUrl = normalizeBilibiliUrl(coverUrl);
+
+    // 检查缓存（命中时刷新 LRU 位置）
+    if (useCache && _coverCache.containsKey(normalizedUrl)) {
+      final cached = _coverCache.remove(normalizedUrl)!;
+      _coverCache[normalizedUrl] = cached;
+      AppLogger.debug('MetadataService', '使用缓存封面: $normalizedUrl');
+      return cached;
     }
 
     try {
-      AppLogger.debug('MetadataService', '加载在线封面: $coverUrl');
+      AppLogger.debug('MetadataService', '加载在线封面: $normalizedUrl');
 
-      final response = await _dio.get(
-        coverUrl,
-        options: Options(responseType: ResponseType.bytes),
+      final response = await _dio.get<List<int>>(
+        normalizedUrl,
+        options: Options(
+          responseType: ResponseType.bytes,
+          headers: bilibiliHeaders,
+        ),
       );
 
-      if (response.statusCode == 200 && response.data is List<int>) {
-        final imageData = Uint8List.fromList(response.data as List<int>);
+      if (_disposed) return null;
 
-        // 添加到缓存
-        if (useCache) {
-          _addToCache(coverUrl, imageData);
+      if (response.statusCode == 200 && response.data != null) {
+        final imageData = Uint8List.fromList(response.data!);
+
+        // 添加到缓存（仅在未销毁时写入）
+        if (useCache && !_disposed) {
+          _addToCache(normalizedUrl, imageData);
         }
 
         AppLogger.debug(
@@ -305,31 +329,56 @@ class MetadataService {
 
   // ==================== 缓存管理 ====================
 
-  /// 添加到缓存
+  /// 添加到缓存（同时受条目上限和字节数上限约束）
   void _addToCache(String url, Uint8List data) {
-    // 如果缓存已满，移除最旧的项
-    if (_coverCache.length >= maxCacheSize) {
+    if (_disposed) return;
+    if (maxCacheSize <= 0 || maxCacheBytes <= 0) return;
+    if (data.lengthInBytes > maxCacheBytes) {
+      AppLogger.debug(
+        'MetadataService',
+        '封面过大 (${data.lengthInBytes} bytes > $maxCacheBytes)，跳过内存缓存',
+      );
+      return;
+    }
+
+    final existing = _coverCache.remove(url);
+    if (existing != null) {
+      _currentCacheBytes -= existing.lengthInBytes;
+    }
+
+    while (_coverCache.isNotEmpty &&
+        (_coverCache.length >= maxCacheSize ||
+            _currentCacheBytes + data.lengthInBytes > maxCacheBytes)) {
       final firstKey = _coverCache.keys.first;
-      _coverCache.remove(firstKey);
-      AppLogger.debug('MetadataService', '缓存已满，移除: $firstKey');
+      final removed = _coverCache.remove(firstKey);
+      if (removed != null) {
+        _currentCacheBytes -= removed.lengthInBytes;
+      }
+      AppLogger.debug('MetadataService', '缓存达上限，淘汰最旧封面: $firstKey');
     }
 
     _coverCache[url] = data;
+    _currentCacheBytes += data.lengthInBytes;
     AppLogger.debug(
       'MetadataService',
-      '添加到缓存: $url, 当前缓存数: ${_coverCache.length}',
+      '添加到缓存: $url, 当前缓存数: ${_coverCache.length}, 总字节: $_currentCacheBytes',
     );
   }
 
   /// 清除封面缓存
   void clearCache() {
     _coverCache.clear();
+    _currentCacheBytes = 0;
     AppLogger.debug('MetadataService', '封面缓存已清除');
   }
 
   /// 清除指定 URL 的缓存
   void clearCacheForUrl(String url) {
-    _coverCache.remove(url);
+    final normalized = normalizeBilibiliUrl(url);
+    final removed = _coverCache.remove(normalized) ?? _coverCache.remove(url);
+    if (removed != null) {
+      _currentCacheBytes -= removed.lengthInBytes;
+    }
     AppLogger.debug('MetadataService', '已清除缓存: $url');
   }
 
@@ -362,8 +411,11 @@ class MetadataService {
     return AudioMetadataHelper.isM4sFormat(filePath);
   }
 
-  /// 获取缓存大小
+  /// 获取缓存条目数
   int get cacheSize => _coverCache.length;
+
+  /// 获取当前封面缓存占用字节数
+  int get cacheBytes => _currentCacheBytes;
 
   // ==================== 测试支持 ====================
 
@@ -382,8 +434,11 @@ class MetadataService {
     if (_disposed) return;
     _disposed = true;
 
-    _dio.close();
+    if (_ownsDio) {
+      _dio.close();
+    }
     _coverCache.clear();
+    _currentCacheBytes = 0;
 
     AppLogger.debug('MetadataService', '服务已释放');
   }

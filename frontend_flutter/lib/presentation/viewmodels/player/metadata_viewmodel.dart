@@ -4,6 +4,7 @@ import 'dart:typed_data';
 import 'package:freezed_annotation/freezed_annotation.dart';
 import 'package:riverpod_annotation/riverpod_annotation.dart';
 
+import '../../../core/constants/playback_config.dart';
 import '../../../core/utils/app_logger.dart';
 import '../../../services/metadata_service.dart';
 
@@ -57,6 +58,9 @@ abstract class AudioMetadata with _$AudioMetadata {
 /// 3. 元数据缓存管理
 @Riverpod(keepAlive: true)
 class MetadataViewModel extends _$MetadataViewModel {
+  static const int _maxCoverCacheEntries = PlaybackConfig.maxCoverCacheSize;
+  static const int _maxCoverCacheBytes = MetadataService.defaultMaxCacheBytes;
+
   MetadataService? _service;
 
   @override
@@ -65,17 +69,51 @@ class MetadataViewModel extends _$MetadataViewModel {
     return const MetadataState();
   }
 
+  Map<String, Uint8List> _insertBoundedCoverCache(
+    Map<String, Uint8List> current,
+    String url,
+    Uint8List data,
+  ) {
+    if (data.lengthInBytes > _maxCoverCacheBytes) {
+      return current;
+    }
+    final next = Map<String, Uint8List>.from(current);
+    next.remove(url);
+    var totalBytes = next.values.fold<int>(
+      0,
+      (sum, bytes) => sum + bytes.lengthInBytes,
+    );
+    while (next.isNotEmpty &&
+        (next.length >= _maxCoverCacheEntries ||
+            totalBytes + data.lengthInBytes > _maxCoverCacheBytes)) {
+      final oldestKey = next.keys.first;
+      final removed = next.remove(oldestKey);
+      if (removed != null) {
+        totalBytes -= removed.lengthInBytes;
+      }
+    }
+    next[url] = data;
+    return next;
+  }
+
   // ==================== 本地元数据提取 ====================
 
   /// 从音频文件提取元数据
   ///
   /// [filePath] 音频文件路径
   /// [fetchCover] 是否提取封面图片（默认 true）
-  Future<MetadataResult> extractFromFile(String filePath, {bool fetchCover = true}) async {
+  Future<MetadataResult> extractFromFile(
+    String filePath, {
+    bool fetchCover = true,
+  }) async {
     try {
       AppLogger.debug('MetadataViewModel', '提取元数据: $filePath');
 
-      final result = await _service!.extractFromFile(filePath, fetchCover: fetchCover);
+      final result = await _service!.extractFromFile(
+        filePath,
+        fetchCover: fetchCover,
+      );
+      if (!ref.mounted) return result;
 
       // 缓存元数据
       if (!result.isEmpty) {
@@ -107,6 +145,7 @@ class MetadataViewModel extends _$MetadataViewModel {
     String coverUrl, {
     bool useCache = true,
   }) async {
+    if (!ref.mounted) return null;
     // 检查缓存
     if (useCache && state.coverCache.containsKey(coverUrl)) {
       return state.coverCache[coverUrl];
@@ -114,12 +153,19 @@ class MetadataViewModel extends _$MetadataViewModel {
 
     try {
       AppLogger.debug('MetadataViewModel', '加载在线封面: $coverUrl');
-      final coverData = await _service!.loadOnlineCover(coverUrl, useCache: false);
+      final coverData = await _service!.loadOnlineCover(
+        coverUrl,
+        useCache: false,
+      );
+      if (!ref.mounted) return null;
 
-      if (coverData != null) {
-        // 添加到缓存
+      if (coverData != null && useCache) {
         state = state.copyWith(
-          coverCache: {...state.coverCache, coverUrl: coverData},
+          coverCache: _insertBoundedCoverCache(
+            state.coverCache,
+            coverUrl,
+            coverData,
+          ),
         );
       }
 
@@ -138,21 +184,30 @@ class MetadataViewModel extends _$MetadataViewModel {
     String coverUrl,
     void Function(Uint8List?) onLoaded,
   ) {
+    if (!ref.mounted) {
+      onLoaded(null);
+      return;
+    }
     loadOnlineCover(coverUrl).then((coverData) {
-      onLoaded(coverData);
+      if (ref.mounted) {
+        onLoaded(coverData);
+      }
     });
   }
 
   /// 清除指定 URL 的缓存
   void clearCacheForUrl(String url) {
+    if (!ref.mounted) return;
     final newCache = Map<String, Uint8List>.from(state.coverCache);
     newCache.remove(url);
     state = state.copyWith(coverCache: newCache);
+    _service!.clearCacheForUrl(url);
     AppLogger.debug('MetadataViewModel', '清除缓存: $url');
   }
 
   /// 清除所有封面缓存
   void clearCache() {
+    if (!ref.mounted) return;
     state = state.copyWith(coverCache: {});
     _service!.clearCache();
     AppLogger.debug('MetadataViewModel', '封面缓存已清除');
@@ -161,12 +216,16 @@ class MetadataViewModel extends _$MetadataViewModel {
   // ==================== 批量操作 ====================
 
   /// 批量提取本地音频元数据
-  Future<Map<String, AudioMetadata>> batchExtractMetadata(List<String> filePaths) async {
+  Future<Map<String, AudioMetadata>> batchExtractMetadata(
+    List<String> filePaths,
+  ) async {
     final results = <String, AudioMetadata>{};
 
     for (final filePath in filePaths) {
+      if (!ref.mounted) break;
       try {
         final result = await extractFromFile(filePath);
+        if (!ref.mounted) break;
         if (!result.isEmpty) {
           results[filePath] = AudioMetadata.fromResult(result);
         }
@@ -175,20 +234,29 @@ class MetadataViewModel extends _$MetadataViewModel {
       }
     }
 
-    AppLogger.info('MetadataViewModel', '批量提取完成: ${results.length}/${filePaths.length}');
+    AppLogger.info(
+      'MetadataViewModel',
+      '批量提取完成: ${results.length}/${filePaths.length}',
+    );
     return results;
   }
 
   /// 批量加载在线封面
   Future<void> batchLoadCovers(List<String> coverUrls) async {
-    final newCache = Map<String, Uint8List>.from(state.coverCache);
+    if (!ref.mounted) return;
+    var newCache = Map<String, Uint8List>.from(state.coverCache);
 
     for (final url in coverUrls) {
+      if (!ref.mounted) return;
       if (!newCache.containsKey(url)) {
         try {
-          final coverData = await _service!.loadOnlineCover(url, useCache: false);
+          final coverData = await _service!.loadOnlineCover(
+            url,
+            useCache: false,
+          );
+          if (!ref.mounted) return;
           if (coverData != null) {
-            newCache[url] = coverData;
+            newCache = _insertBoundedCoverCache(newCache, url, coverData);
           }
         } catch (e) {
           AppLogger.warn('MetadataViewModel', '加载封面失败: $url');
@@ -196,8 +264,12 @@ class MetadataViewModel extends _$MetadataViewModel {
       }
     }
 
+    if (!ref.mounted) return;
     state = state.copyWith(coverCache: newCache);
-    AppLogger.info('MetadataViewModel', '批量加载封面完成: ${newCache.length}/${coverUrls.length}');
+    AppLogger.info(
+      'MetadataViewModel',
+      '批量加载封面完成: ${newCache.length}/${coverUrls.length}',
+    );
   }
 
   // ==================== 工具方法 ====================
@@ -223,5 +295,7 @@ class MetadataViewModel extends _$MetadataViewModel {
 /// MetadataService Provider
 @riverpod
 MetadataService metadataService(Ref ref) {
-  return MetadataService();
+  final service = MetadataService();
+  ref.onDispose(service.dispose);
+  return service;
 }

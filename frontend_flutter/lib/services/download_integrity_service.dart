@@ -23,11 +23,12 @@ class DownloadIntegrityService {
 
     // 启动时立即执行一次全量扫描
     await performFullScan();
+    if (!_isRunning) return;
 
     // 启动定期轮询（每30分钟）
     _periodicTimer = Timer.periodic(
       const Duration(minutes: 30),
-      (_) => performIncrementalCheck(),
+      (_) => unawaited(performIncrementalCheck()),
     );
 
     AppLogger.info('DownloadIntegrityService', '下载完整性服务已启动');
@@ -55,7 +56,14 @@ class DownloadIntegrityService {
       final List<String> missingFiles = [];
 
       for (final track in downloadedTracks) {
-        if (track.localPath == null) continue;
+        if (track.localPath == null || track.localPath!.isEmpty) {
+          AppLogger.warn(
+            'DownloadIntegrityService',
+            '已下载记录缺少本地路径: ${track.sourceId}',
+          );
+          missingFiles.add(track.sourceId);
+          continue;
+        }
 
         // 验证文件是否存在且有效
         final file = File(track.localPath!);
@@ -97,12 +105,16 @@ class DownloadIntegrityService {
       final List<String> missingFiles = [];
 
       for (final track in recentTracks) {
-        if (track.localPath == null) continue;
+        if (track.localPath == null || track.localPath!.isEmpty) {
+          missingFiles.add(track.sourceId);
+          continue;
+        }
 
         final file = File(track.localPath!);
         final exists = await file.exists();
+        final isValid = exists && await file.length() > 0;
 
-        if (!exists) {
+        if (!isValid) {
           missingFiles.add(track.sourceId);
         }
       }
@@ -110,7 +122,7 @@ class DownloadIntegrityService {
       if (missingFiles.isNotEmpty) {
         await _trackDao.batchUpdateDownloadStatus(missingFiles, false);
         AppLogger.info('DownloadIntegrityService',
-            '增量检查发现 ${missingFiles.length} 个缺失文件');
+            '增量检查发现 ${missingFiles.length} 个缺失或无效文件');
       }
     } catch (e) {
       AppLogger.error('DownloadIntegrityService', '增量检查失败: $e');
@@ -123,7 +135,13 @@ class DownloadIntegrityService {
   Future<bool> validateFile(String sourceId) async {
     try {
       final track = await _trackDao.getBySourceId(sourceId);
-      if (track == null || track.localPath == null) return false;
+      if (track == null) return false;
+      if (track.localPath == null || track.localPath!.isEmpty) {
+        if (track.isDownloaded) {
+          await _trackDao.markAsNotDownloaded(sourceId);
+        }
+        return false;
+      }
 
       final file = File(track.localPath!);
       final exists = await file.exists();
@@ -148,9 +166,15 @@ class DownloadIntegrityService {
   Future<String?> getValidLocalPath(String sourceId) async {
     try {
       final track = await _trackDao.getBySourceId(sourceId);
-      if (track?.localPath == null) return null;
+      if (track == null) return null;
+      if (track.localPath == null || track.localPath!.isEmpty) {
+        if (track.isDownloaded) {
+          await _trackDao.markAsNotDownloaded(sourceId);
+        }
+        return null;
+      }
 
-      final file = File(track!.localPath!);
+      final file = File(track.localPath!);
       final exists = await file.exists();
       final isValid = exists && await file.length() > 0;
 

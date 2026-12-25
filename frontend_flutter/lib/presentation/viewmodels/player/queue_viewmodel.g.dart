@@ -13,7 +13,7 @@ part of 'queue_viewmodel.dart';
 /// 职责：
 /// 1. 播放队列管理（添加、删除、清空）
 /// 2. 当前播放索引管理
-/// 3. 播放模式管理
+/// 3. 播放模式管理（含随机播放顺序）
 /// 4. 持久化播放队列
 ///
 /// 注意：播放控制逻辑已移至 PlaybackViewModel
@@ -26,7 +26,7 @@ final queueViewModelProvider = QueueViewModelProvider._();
 /// 职责：
 /// 1. 播放队列管理（添加、删除、清空）
 /// 2. 当前播放索引管理
-/// 3. 播放模式管理
+/// 3. 播放模式管理（含随机播放顺序）
 /// 4. 持久化播放队列
 ///
 /// 注意：播放控制逻辑已移至 PlaybackViewModel
@@ -37,7 +37,7 @@ final class QueueViewModelProvider
   /// 职责：
   /// 1. 播放队列管理（添加、删除、清空）
   /// 2. 当前播放索引管理
-  /// 3. 播放模式管理
+  /// 3. 播放模式管理（含随机播放顺序）
   /// 4. 持久化播放队列
   ///
   /// 注意：播放控制逻辑已移至 PlaybackViewModel
@@ -68,14 +68,14 @@ final class QueueViewModelProvider
   }
 }
 
-String _$queueViewModelHash() => r'f80282dbaa2737e0cc83199566596bc40ea2cf3b';
+String _$queueViewModelHash() => r'24deb0f1a08ca5b63c8d402122bdb6f90eb7efd9';
 
 /// 播放队列 ViewModel（Riverpod 3.0 Notifier 模式）
 ///
 /// 职责：
 /// 1. 播放队列管理（添加、删除、清空）
 /// 2. 当前播放索引管理
-/// 3. 播放模式管理
+/// 3. 播放模式管理（含随机播放顺序）
 /// 4. 持久化播放队列
 ///
 /// 注意：播放控制逻辑已移至 PlaybackViewModel

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:io';
 import 'dart:convert';
 
@@ -68,8 +69,26 @@ class AppLogger {
   /// 日志目录名称
   static const String _logDirectoryName = 'logs';
 
-  /// 当前日志级别（可动态调整）
-  LogLevel _currentLevel = LogLevel.debug;
+  /// 敏感键名匹配
+  static final RegExp _sensitiveKeyPattern = RegExp(
+    r'(token|password|passwd|secret|cookie|sessdata|bili_jct|authorization|auth|api_?key|sign|credential)',
+    caseSensitive: false,
+  );
+
+  /// URL 查询参数中的敏感字段匹配
+  static final RegExp _sensitiveQueryParamPattern = RegExp(
+    r'([?&](?:sign|key|auth|auth_key|token|access_token|refresh_token|sessdata|bili_jct|cookie|password|secret|upsig)=)[^&\s]+',
+    caseSensitive: false,
+  );
+
+  /// 文本中的敏感键值对匹配
+  static final RegExp _sensitiveInlineKvPattern = RegExp(
+    r'\b(SESSDATA|bili_jct|cookie|authorization|password|access_token|refresh_token)\s*[:=]\s*[^\s,;]+',
+    caseSensitive: false,
+  );
+
+  /// 当前日志级别（Release 模式默认 info，Debug/Profile 默认 debug）
+  LogLevel _currentLevel = kReleaseMode ? LogLevel.info : LogLevel.debug;
 
   /// 获取当前日志级别
   LogLevel get currentLevel => _currentLevel;
@@ -90,8 +109,8 @@ class AppLogger {
   /// 是否已初始化
   bool _isInitialized = false;
 
-  /// 日志写入队列（避免并发写入导致乱码）
-  final List<String> _writeQueue = [];
+  /// 日志写入队列（FIFO Queue，O(1) 出队，避免并发写入导致乱码）
+  final Queue<String> _writeQueue = Queue<String>();
 
   /// 是否正在写入
   bool _isWriting = false;
@@ -139,11 +158,13 @@ class AppLogger {
 
       // 在开发环境下输出日志目录路径
       if (kDebugMode) {
+        // ignore: avoid_print
         print('📁 AppLogger: 日志目录 = ${_logDirectory!.path}');
       }
     } catch (e, stackTrace) {
       // 初始化失败时降级为仅控制台输出
       if (kDebugMode) {
+        // ignore: avoid_print
         print('❌ AppLogger 初始化失败: $e\n$stackTrace');
       }
       // 标记为已初始化（避免重复尝试）
@@ -182,6 +203,19 @@ class AppLogger {
       stackTrace: stackTrace,
       extra: extra,
     );
+  }
+
+  /// 脱敏字符串中的敏感字段与 URL 查询令牌
+  static String redactSensitiveText(String input) {
+    var result = input.replaceAllMapped(
+      _sensitiveQueryParamPattern,
+      (match) => '${match.group(1)}***',
+    );
+    result = result.replaceAllMapped(
+      _sensitiveInlineKvPattern,
+      (match) => '${match.group(1)}=***',
+    );
+    return result;
   }
 
   // ==================== 用户操作追踪 ====================
@@ -254,17 +288,30 @@ class AppLogger {
 
   // ==================== 日志文件管理 ====================
 
-  /// 获取所有日志文件
+  bool _isManagedLogFile(File file) {
+    final name = file.path.split(RegExp(r'[\\/]')).last;
+    return name.endsWith(_logFileExtension) ||
+        name.contains('$_logFileExtension.');
+  }
+
+  /// 获取所有日志文件（包含当前 `*.log` 与轮转后的 `*.log.<timestamp>`）
   Future<List<File>> getLogFiles() async {
     if (_logDirectory == null || !await _logDirectory!.exists()) {
       return [];
     }
-    return _logDirectory!
+    final files = _logDirectory!
         .listSync()
         .whereType<File>()
-        .where((f) => f.path.endsWith(_logFileExtension))
-        .toList()
-      ..sort((a, b) => b.path.compareTo(a.path)); // 按时间倒序
+        .where(_isManagedLogFile)
+        .toList();
+    files.sort((a, b) {
+      try {
+        final cmp = b.lastModifiedSync().compareTo(a.lastModifiedSync());
+        if (cmp != 0) return cmp;
+      } catch (_) {}
+      return b.path.compareTo(a.path);
+    });
+    return files;
   }
 
   /// 获取当前日志文件内容
@@ -325,12 +372,39 @@ class AppLogger {
     final logEntry = _formatLogEntry(level, tag, message, error, stackTrace, extra);
 
     // 控制台输出（开发环境）
-    if (kDebugMode) {
-      _printToConsole(level, tag, logEntry, error, stackTrace);
+    if (kDebugMode && LogConfig.enableConsoleLogging) {
+      _printToConsole(level, logEntry);
     }
 
     // 文件持久化（异步，不阻塞）
-    _writeToFile(logEntry);
+    if (LogConfig.enableFileLogging) {
+      unawaited(_writeToFile(logEntry));
+    }
+  }
+
+  dynamic _sanitizeValue(dynamic value) {
+    if (value == null || value is num || value is bool) {
+      return value;
+    }
+    if (value is String) {
+      return redactSensitiveText(value);
+    }
+    if (value is Map) {
+      final sanitized = <String, dynamic>{};
+      value.forEach((k, v) {
+        final keyStr = k.toString();
+        if (_sensitiveKeyPattern.hasMatch(keyStr)) {
+          sanitized[keyStr] = '***';
+        } else {
+          sanitized[keyStr] = _sanitizeValue(v);
+        }
+      });
+      return sanitized;
+    }
+    if (value is Iterable) {
+      return value.map(_sanitizeValue).toList();
+    }
+    return redactSensitiveText(value.toString());
   }
 
   /// 格式化日志条目
@@ -354,47 +428,43 @@ class AppLogger {
     // 标签
     buffer.write('[$tag] ');
 
-    // 消息
-    buffer.write(message);
+    // 消息（脱敏处理）
+    buffer.write(redactSensitiveText(message));
 
-    // 额外信息
+    // 额外信息（脱敏 + 安全序列化，防止不可编码对象导致崩溃）
     if (extra != null && extra.isNotEmpty) {
-      buffer.write(' | ${const JsonEncoder.withIndent(null).convert(extra)}');
+      try {
+        final sanitizedExtra = _sanitizeValue(extra);
+        buffer.write(
+          ' | ${const JsonEncoder.withIndent(null).convert(sanitizedExtra)}',
+        );
+      } catch (e) {
+        buffer.write(' | ${redactSensitiveText(extra.toString())}');
+      }
     }
 
     // 错误信息
     if (error != null) {
-      buffer.write('\n  Error: $error');
+      buffer.write('\n  Error: ${redactSensitiveText(error.toString())}');
     }
 
     // 堆栈跟踪
     if (stackTrace != null) {
-      buffer.write('\n  StackTrace:\n${stackTrace.toString().split('\n').take(10).join('\n')}');
+      buffer.write(
+        '\n  StackTrace:\n${stackTrace.toString().split('\n').take(10).join('\n')}',
+      );
     }
 
     return buffer.toString();
   }
 
-  /// 输出到控制台
-  void _printToConsole(
-    LogLevel level,
-    String tag,
-    String logEntry,
-    Object? error,
-    StackTrace? stackTrace,
-  ) {
-    // 根据级别选择颜色
+  /// 输出到控制台（不再重复拼接 tag 或再次打印堆栈）
+  void _printToConsole(LogLevel level, String logEntry) {
     final color = _getConsoleColor(level);
     final emoji = _getLevelEmoji(level);
 
     // ignore: avoid_print
-    print('$color$emoji [$tag] $logEntry\u001B[0m');
-
-    // 单独打印堆栈（便于调试）
-    if (stackTrace != null && level == LogLevel.error) {
-      // ignore: avoid_print
-      print('$color  └─ StackTrace:\n${stackTrace.toString().split('\n').take(5).join('\n')}\u001B[0m');
-    }
+    print('$color$emoji $logEntry\u001B[0m');
   }
 
   /// 获取控制台颜色代码
@@ -433,7 +503,7 @@ class AppLogger {
     }
 
     // 加入队列
-    _writeQueue.add(logEntry);
+    _writeQueue.addLast(logEntry);
 
     // 如果正在写入，直接返回（等待当前写入完成）
     if (_isWriting) {
@@ -444,7 +514,7 @@ class AppLogger {
     _isWriting = true;
     try {
       while (_writeQueue.isNotEmpty) {
-        final entry = _writeQueue.removeAt(0);
+        final entry = _writeQueue.removeFirst();
         await _writeEntryToFile(entry);
       }
     } finally {

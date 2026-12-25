@@ -12,6 +12,8 @@ import '../../../core/errors/exceptions.dart';
 import '../../../core/storage/shared_storage_service.dart';
 import '../../../core/utils/app_logger.dart';
 import '../../../core/utils/playback_state_validator.dart';
+import '../../../data/repositories/repository_providers.dart'
+    show sharedStorageServiceProvider;
 import '../../../models/local_playable.dart';
 import '../../../models/online_playable.dart';
 import '../../../models/playable_audio.dart';
@@ -21,7 +23,6 @@ import '../../../services/background_audio_service.dart';
 import '../../../services/bilibili_api_service.dart';
 import '../../../services/bilibili_headers.dart';
 import '../library/history_viewmodel.dart';
-import '../library/playlist_viewmodel.dart' show sharedStorageServiceProvider;
 import '../../widgets/common/snackbar_helper.dart';
 import 'queue_viewmodel.dart';
 
@@ -95,6 +96,9 @@ abstract class PlaybackState with _$PlaybackState {
 /// - QueueViewModel: 队列数据（只读取，不修改）
 @Riverpod(keepAlive: true)
 class PlaybackViewModel extends _$PlaybackViewModel {
+  static const int _maxTrackPositions = 200;
+  static const int _deadlineMarginSeconds = 60;
+
   AudioPlayerService? _audioService;
   late BackgroundAudioService _background;
   bool _resumeAfterInterruption = false;
@@ -104,10 +108,12 @@ class PlaybackViewModel extends _$PlaybackViewModel {
   int _requestId = 0;
   CancelToken? _sourceToken;
   String? _loadedPlayableId;
+  String? _loadedStreamUrl;
+  int _streamErrorRetryCount = 0;
   Future<void> _engineOperations = Future.value();
   late Future<void> _initialization;
 
-  /// 各曲目已播放到的秒数（键为 playable.id），用于切歌/重启后恢复进度
+  /// 各曲目已播放到的秒数（键为 playable.id，按 LRU 保留最多 200 条），用于切歌/重启后恢复进度
   final Map<String, int> _trackPositions = {};
 
   /// 曲目位置写入队列，串行落盘避免并发覆盖
@@ -152,7 +158,7 @@ class PlaybackViewModel extends _$PlaybackViewModel {
   }
 
   Future<void> _init() async {
-    if (_disposed) return;
+    if (_disposed || !ref.mounted) return;
     // 加载播放设置
     double volume = 1.0;
     double speed = 1.0;
@@ -169,9 +175,9 @@ class PlaybackViewModel extends _$PlaybackViewModel {
     state = state.copyWith(volume: volume, speed: speed);
 
     await _audioService!.setVolume(volume);
-    if (_disposed) return;
+    if (_disposed || !ref.mounted) return;
     await _audioService!.setPlaybackRate(speed);
-    if (_disposed) return;
+    if (_disposed || !ref.mounted) return;
     _initListeners();
     _subscriptions.add(
       _background.commands.listen((command) {
@@ -183,14 +189,16 @@ class PlaybackViewModel extends _$PlaybackViewModel {
     AppLogger.info('PlaybackViewModel', '初始化完成');
 
     // 执行初始化完成回调
-    for (final callback in _onInitializedCallbacks) {
+    final callbacks = List<void Function()>.from(_onInitializedCallbacks);
+    _onInitializedCallbacks.clear();
+    for (final callback in callbacks) {
+      if (_disposed || !ref.mounted) break;
       callback();
     }
-    _onInitializedCallbacks.clear();
   }
 
   Future<void> _handleSystemCommand(Map<String, dynamic> command) async {
-    if (_disposed) return;
+    if (_disposed || !ref.mounted) return;
     try {
       switch (command['action']) {
         case 'play':
@@ -224,10 +232,16 @@ class PlaybackViewModel extends _$PlaybackViewModel {
   /// 注册初始化完成回调
   void onInitialized(void Function() callback) {
     if (_isInitialized) {
-      callback();
+      if (!_disposed && ref.mounted) callback();
     } else {
       _onInitializedCallbacks.add(callback);
     }
+  }
+
+  /// 同步队列变更后的当前索引（由 QueueViewModel 在删除/重排前项时调用）
+  void syncCurrentIndex(int index) {
+    if (_disposed || !ref.mounted || state.currentPlayable == null) return;
+    state = state.copyWith(currentIndex: index);
   }
 
   void _initListeners() {
@@ -262,6 +276,14 @@ class PlaybackViewModel extends _$PlaybackViewModel {
         _onPlaybackComplete();
       }),
     );
+
+    // 异步播放器错误流监听（libmpv 网络 403/流失效等错误）
+    _subscriptions.add(
+      _audioService!.errorStream.listen((error) {
+        if (!_acceptEngineEvent) return;
+        _onPlayerError(error);
+      }),
+    );
   }
 
   void _onPlayerStateChanged(AudioPlaybackState playerState) {
@@ -276,6 +298,58 @@ class PlaybackViewModel extends _$PlaybackViewModel {
     _validateState();
   }
 
+  bool _isRecoverableStreamError(String error) {
+    final lower = error.toLowerCase();
+    return lower.contains('403') ||
+        lower.contains('410') ||
+        lower.contains('forbidden') ||
+        lower.contains('expired') ||
+        lower.contains('http error 4');
+  }
+
+  void _onPlayerError(String error) {
+    if (error.trim().isEmpty) return;
+    final playable = state.currentPlayable;
+    if (playable == null) return;
+
+    AppLogger.error('PlaybackViewModel', '播放器异步错误: $error');
+
+    // 在线音频遇到 403 / 过期流地址时，自动刷新流地址并重试一次
+    if (playable is OnlinePlayable &&
+        _isRecoverableStreamError(error) &&
+        _streamErrorRetryCount == 0) {
+      _streamErrorRetryCount = 1;
+      final resumeSec = state.position.inSeconds;
+      final shouldAutoPlay = state.isPlaying || !state.isPaused;
+      AppLogger.warn(
+        'PlaybackViewModel',
+        '检测到在线音频流失效/403，刷新流地址自动重试: ${playable.title}',
+      );
+      unawaited(
+        _activateSource(
+          playable,
+          index: state.currentIndex,
+          autoPlay: shouldAutoPlay,
+          startPosition: resumeSec,
+          forceRefresh: true,
+          isRetry: true,
+        ).catchError((Object e) {
+          AppLogger.error('PlaybackViewModel', '自动刷新重试失败: $e');
+        }),
+      );
+      return;
+    }
+
+    _stopPositionSaveTimer();
+    state = state.copyWith(
+      isPlaying: false,
+      isPaused: false,
+      isLoading: false,
+      errorMessage: getUserFriendlyMessage(classifyError(error)),
+    );
+    _validateState();
+  }
+
   void _onPlaybackComplete() {
     AppLogger.info('PlaybackViewModel', '播放完成');
     _stopPositionSaveTimer();
@@ -283,9 +357,16 @@ class PlaybackViewModel extends _$PlaybackViewModel {
     final playable = state.currentPlayable;
     if (playable != null) {
       _forgetPosition(playable.id);
-      unawaited(_storage!.setInt(StorageKeys.currentPlaybackPosition, 0));
+      unawaited(
+        _storage!
+            .setInt(StorageKeys.currentPlaybackPosition, 0)
+            .catchError((Object e) {
+              AppLogger.warn('PlaybackViewModel', '清除当前播放位置失败: $e');
+              return false;
+            }),
+      );
     }
-    state = state.copyWith(isPlaying: false, isCompleted: true);
+    state = state.copyWith(isPlaying: false, isPaused: false, isCompleted: true);
     _validateState();
     _playNextAutomatically();
   }
@@ -352,8 +433,13 @@ class PlaybackViewModel extends _$PlaybackViewModel {
     int index = -1,
     bool autoPlay = false,
     int startPosition = 0,
+    bool forceRefresh = false,
+    bool isRetry = false,
   }) async {
-    if (_disposed) return;
+    if (_disposed || !ref.mounted) return;
+    if (!isRetry) {
+      _streamErrorRetryCount = 0;
+    }
     // 切歌前先记住当前曲目的进度，避免切换后进度丢失
     _rememberCurrentPosition();
     // 优先使用调用方指定的起始位置，否则使用该曲目上次的进度
@@ -375,9 +461,13 @@ class PlaybackViewModel extends _$PlaybackViewModel {
       isCompleted: false,
     );
     try {
-      final url = playable is OnlinePlayable
-          ? await _resolveOnlineStreamUrl(playable, cancelToken: token)
-          : playable.url;
+      final candidateUrls = playable is OnlinePlayable
+          ? await _resolveOnlineStreamUrls(
+              playable,
+              forceRefresh: forceRefresh,
+              cancelToken: token,
+            )
+          : <String>[playable.url];
       if (!_isCurrent(id)) return;
       await _withEngine(id, () async {
         if (autoPlay) {
@@ -386,19 +476,41 @@ class PlaybackViewModel extends _$PlaybackViewModel {
           if (!ready) throw StateError('无法取得音频焦点');
         }
         _loadedPlayableId = null;
+        _loadedStreamUrl = null;
         // 准备音源不自动播放；只有仍为当前请求时才允许开始播放。
         if (playable is OnlinePlayable) {
-          await _audioService!.setUrlSource(
-            url,
-            httpHeaders: playable.httpHeaders ?? bilibiliHeaders,
-          );
+          Object? lastError;
+          String? openedUrl;
+          for (final candidateUrl in candidateUrls) {
+            if (!_isCurrent(id)) return;
+            try {
+              await _audioService!.setUrlSource(
+                candidateUrl,
+                httpHeaders: playable.httpHeaders ?? bilibiliHeaders,
+              );
+              openedUrl = candidateUrl;
+              break;
+            } catch (e) {
+              lastError = e;
+              AppLogger.warn(
+                'PlaybackViewModel',
+                '设置在线音源失败，尝试备用流: ${Uri.tryParse(candidateUrl)?.host ?? 'audio'} - $e',
+              );
+            }
+          }
+          if (openedUrl == null) {
+            throw lastError ?? Exception('无法打开在线音频流');
+          }
+          _loadedStreamUrl = openedUrl;
         } else if (playable is LocalPlayable) {
-          await _audioService!.setSource(url);
+          await _audioService!.setSource(candidateUrls.first);
+          _loadedStreamUrl = candidateUrls.first;
         } else {
           throw StateError('不支持的音频类型');
         }
         if (!_isCurrent(id)) return;
         _loadedPlayableId = playable.id;
+        var appliedPosition = Duration.zero;
         if (resumeSeconds > 0) {
           // media_kit 的 open() 在媒体加载完成前就返回，此时 seek 会被随后的
           // 加载过程覆盖（播放仍从 0 开始），必须先等时长就绪再 seek
@@ -407,6 +519,7 @@ class PlaybackViewModel extends _$PlaybackViewModel {
           if (seekable) {
             try {
               await _audioService!.seek(Duration(seconds: resumeSeconds));
+              appliedPosition = Duration(seconds: resumeSeconds);
             } catch (e) {
               AppLogger.warn('PlaybackViewModel', '恢复播放位置失败，从头播放: $e');
             }
@@ -424,7 +537,7 @@ class PlaybackViewModel extends _$PlaybackViewModel {
           isLoading: false,
           isPlaying: autoPlay,
           isPaused: !autoPlay,
-          position: Duration(seconds: resumeSeconds),
+          position: appliedPosition,
           duration: _audioService!.duration,
         );
         if (autoPlay) {
@@ -449,11 +562,28 @@ class PlaybackViewModel extends _$PlaybackViewModel {
     }
   }
 
-  Future<String> _resolveOnlineStreamUrl(
+  /// 检查 Bilibili 流地址中的 deadline 参数是否已过期或将在 60 秒内过期
+  bool _isBilibiliUrlExpired(String url, {DateTime? now}) {
+    final uri = Uri.tryParse(url);
+    if (uri == null) return false;
+    final deadlineRaw = uri.queryParameters['deadline'];
+    if (deadlineRaw == null || deadlineRaw.isEmpty) return false;
+    final deadlineSec = int.tryParse(deadlineRaw);
+    if (deadlineSec == null) return false;
+    final currentSec = (now ?? DateTime.now()).millisecondsSinceEpoch ~/ 1000;
+    return deadlineSec <= currentSec + _deadlineMarginSeconds;
+  }
+
+  Future<List<String>> _resolveOnlineStreamUrls(
     OnlinePlayable playable, {
+    bool forceRefresh = false,
     CancelToken? cancelToken,
   }) async {
-    if (playable.url.isNotEmpty) return playable.url;
+    if (!forceRefresh &&
+        playable.url.isNotEmpty &&
+        !_isBilibiliUrlExpired(playable.url)) {
+      return [playable.url];
+    }
     final streams = await ref
         .read(bilibiliApiServiceProvider)
         .getAudioStreams(
@@ -462,11 +592,20 @@ class PlaybackViewModel extends _$PlaybackViewModel {
           cancelToken: cancelToken,
         );
     if (streams.streams.isEmpty) throw Exception('无法获取音频流');
-    return streams.streams.first.url;
+    final urls = <String>[];
+    for (final stream in streams.streams) {
+      for (final u in stream.allUrls) {
+        if (u.isNotEmpty && !urls.contains(u)) {
+          urls.add(u);
+        }
+      }
+    }
+    if (urls.isEmpty) throw Exception('无法获取有效音频流地址');
+    return urls;
   }
 
   Future<void> pause({bool fromInterruption = false}) async {
-    if (_disposed) return;
+    if (_disposed || !ref.mounted) return;
     if (!fromInterruption) _resumeAfterInterruption = false;
     final id = _invalidateSource();
     await _withEngine(id, () async {
@@ -483,10 +622,22 @@ class PlaybackViewModel extends _$PlaybackViewModel {
   }
 
   Future<void> resume() async {
-    if (_disposed || state.currentPlayable == null) return;
+    if (_disposed || !ref.mounted || state.currentPlayable == null) return;
     final playable = state.currentPlayable!;
-    if (state.isLoading || _loadedPlayableId != playable.id) {
-      await play(playable, index: state.currentIndex);
+    final expiredLoadedOnline =
+        playable is OnlinePlayable &&
+        _loadedStreamUrl != null &&
+        _isBilibiliUrlExpired(_loadedStreamUrl!);
+    if (state.isLoading ||
+        _loadedPlayableId != playable.id ||
+        expiredLoadedOnline) {
+      await _activateSource(
+        playable,
+        index: state.currentIndex,
+        autoPlay: true,
+        startPosition: state.position.inSeconds,
+        forceRefresh: expiredLoadedOnline,
+      );
       return;
     }
     final id = _invalidateSource();
@@ -529,7 +680,7 @@ class PlaybackViewModel extends _$PlaybackViewModel {
 
   /// 停止会立即使尚未完成的解析/准备请求失效。
   Future<void> stop() async {
-    if (_disposed) return;
+    if (_disposed || !ref.mounted) return;
     _rememberCurrentPosition();
     _resumeAfterInterruption = false;
     final id = _invalidateSource();
@@ -543,12 +694,14 @@ class PlaybackViewModel extends _$PlaybackViewModel {
       await _audioService!.stop();
       await _background.stop();
       _loadedPlayableId = null;
+      _loadedStreamUrl = null;
     });
   }
 
   /// 跳转
   Future<void> seek(Duration position) async {
     if (_disposed ||
+        !ref.mounted ||
         state.currentPlayable == null ||
         state.isLoading ||
         _loadedPlayableId != state.currentPlayable?.id) {
@@ -559,52 +712,54 @@ class PlaybackViewModel extends _$PlaybackViewModel {
     AppLogger.debug('PlaybackViewModel', '跳转到: ${position.inSeconds}秒');
   }
 
-  /// 播放下一首
-  ///
-  /// 如果已是列表最后一首，则循环到第一首开始播放并弹出提示。
+  /// 播放下一首（支持顺序/循环/随机模式）
   Future<void> next() async {
+    if (_disposed || !ref.mounted) return;
     final queueNotifier = ref.read(queueViewModelProvider.notifier);
     final queueState = ref.read(queueViewModelProvider);
+    final queue = queueState.queue;
 
-    if (queueState.queue?.tracks.isEmpty ?? true) return;
+    if (queue == null || queue.tracks.isEmpty) return;
 
-    final nextIndex = queueNotifier.hasNext
-        ? (queueState.queue!.currentIndex + 1)
-        : 0;
+    final wrapped = !queueNotifier.hasNext;
+    final nextIndex = queueNotifier.resolveNextIndex();
+    if (nextIndex < 0 || nextIndex >= queue.tracks.length) return;
 
-    // 循环到第一首时弹出提示
-    if (!queueNotifier.hasNext) {
+    // 顺序/列表循环到达末尾回绕到第一首时弹出提示
+    if (wrapped && queue.playMode != PlayMode.shuffle) {
       SnackbarHelper.showToast('列表播放完，从列表第一首开始播放');
       AppLogger.info('PlaybackViewModel', '列表循环：最后一首 → 第一首');
     }
 
-    final nextPlayable = queueState.queue!.tracks[nextIndex];
+    final latestTracks = ref.read(queueViewModelProvider).queue!.tracks;
+    final nextPlayable = latestTracks[nextIndex];
     queueNotifier.setCurrentIndex(nextIndex);
 
     await play(nextPlayable, index: nextIndex);
     AppLogger.info('PlaybackViewModel', '播放下一首: ${nextPlayable.title}');
   }
 
-  /// 播放上一首
-  ///
-  /// 如果已是列表第一首，则循环到最后一首并弹出提示。
+  /// 播放上一首（支持顺序/循环/随机模式）
   Future<void> previous() async {
+    if (_disposed || !ref.mounted) return;
     final queueNotifier = ref.read(queueViewModelProvider.notifier);
     final queueState = ref.read(queueViewModelProvider);
+    final queue = queueState.queue;
 
-    if (queueState.queue?.tracks.isEmpty ?? true) return;
+    if (queue == null || queue.tracks.isEmpty) return;
 
-    final prevIndex = queueNotifier.hasPrevious
-        ? (queueState.queue!.currentIndex - 1)
-        : (queueState.queue!.tracks.length - 1);
+    final wrapped = !queueNotifier.hasPrevious;
+    final prevIndex = queueNotifier.resolvePreviousIndex();
+    if (prevIndex < 0 || prevIndex >= queue.tracks.length) return;
 
-    // 循环到最后一首时弹出提示
-    if (!queueNotifier.hasPrevious) {
+    // 顺序/列表循环播到头回绕到最后一首时弹出提示
+    if (wrapped && queue.playMode != PlayMode.shuffle) {
       SnackbarHelper.showToast('列表播到头，从列表最后一首开始播放');
       AppLogger.info('PlaybackViewModel', '列表循环：第一首 → 最后一首');
     }
 
-    final prevPlayable = queueState.queue!.tracks[prevIndex];
+    final latestTracks = ref.read(queueViewModelProvider).queue!.tracks;
+    final prevPlayable = latestTracks[prevIndex];
     queueNotifier.setCurrentIndex(prevIndex);
 
     await play(prevPlayable, index: prevIndex);
@@ -613,18 +768,42 @@ class PlaybackViewModel extends _$PlaybackViewModel {
 
   void _playNextAutomatically() async {
     try {
+      if (_disposed || !ref.mounted) return;
+      final queueNotifier = ref.read(queueViewModelProvider.notifier);
       final queueState = ref.read(queueViewModelProvider);
+      final queue = queueState.queue;
+      if (queue == null || queue.tracks.isEmpty) return;
 
-      if (queueState.queue?.playMode == PlayMode.loopOne) {
-        // 单曲循环
-        final current = state.currentPlayable;
-        if (current != null) {
-          await play(current, index: queueState.queue?.currentIndex ?? -1);
-        }
-        return;
+      switch (queue.playMode) {
+        case PlayMode.loopOne:
+          final current = state.currentPlayable ?? queueNotifier.currentPlayable;
+          if (current != null) {
+            await play(current, index: queue.currentIndex);
+          }
+          return;
+
+        case PlayMode.sequence:
+          if (!queueNotifier.hasNext) {
+            AppLogger.info('PlaybackViewModel', '顺序播放已到达列表末尾，停止自动切歌');
+            return;
+          }
+          final nextIndex = queueNotifier.resolveNextIndex();
+          if (nextIndex < 0 || nextIndex >= queue.tracks.length) return;
+          final nextPlayable = queue.tracks[nextIndex];
+          queueNotifier.setCurrentIndex(nextIndex);
+          await play(nextPlayable, index: nextIndex);
+          return;
+
+        case PlayMode.loopAll:
+        case PlayMode.shuffle:
+          final nextIndex = queueNotifier.resolveNextIndex();
+          if (nextIndex < 0 || nextIndex >= queue.tracks.length) return;
+          final latestTracks = ref.read(queueViewModelProvider).queue!.tracks;
+          final nextPlayable = latestTracks[nextIndex];
+          queueNotifier.setCurrentIndex(nextIndex);
+          await play(nextPlayable, index: nextIndex);
+          return;
       }
-
-      await next();
     } catch (e) {
       AppLogger.error('PlaybackViewModel', '自动播放下一首失败: $e');
     }
@@ -633,17 +812,19 @@ class PlaybackViewModel extends _$PlaybackViewModel {
   // ==================== 音量/倍速 ====================
 
   Future<void> setVolume(double value) async {
-    if (_disposed) return;
+    if (_disposed || !ref.mounted) return;
     final clamped = value.clamp(0.0, 1.0);
     await _audioService!.setVolume(clamped);
+    if (_disposed || !ref.mounted) return;
     state = state.copyWith(volume: clamped);
     await _storage!.setDouble(StorageKeys.playbackVolume, clamped);
   }
 
   Future<void> setSpeed(double value) async {
-    if (_disposed) return;
+    if (_disposed || !ref.mounted) return;
     final clamped = value.clamp(0.5, 2.0);
     await _audioService!.setPlaybackRate(clamped);
+    if (_disposed || !ref.mounted) return;
     state = state.copyWith(speed: clamped);
     await _storage!.setDouble(StorageKeys.playbackSpeed, clamped);
   }
@@ -658,7 +839,7 @@ class PlaybackViewModel extends _$PlaybackViewModel {
   /// 如果当前音频源已就绪（相同 ID 且播放器已加载有效时长），
   /// 则跳过重复准备，仅恢复到保存的播放位置。
   Future<void> prepareCurrentFromQueue() async {
-    if (_disposed) return;
+    if (_disposed || !ref.mounted) return;
 
     final queueNotifier = ref.read(queueViewModelProvider.notifier);
     final queueState = ref.read(queueViewModelProvider);
@@ -691,20 +872,31 @@ class PlaybackViewModel extends _$PlaybackViewModel {
       '恢复队列项: ${playable.title}, 位置: ${savedPosition}s',
     );
 
-    await prepareSource(playable, startPosition: savedPosition);
+    await prepareSource(
+      playable,
+      startPosition: savedPosition,
+      index: currentIndex,
+    );
   }
 
   /// 准备音频源（不自动播放）
   ///
   /// 用于恢复播放时准备音频源并设置起始位置
-  Future<void> prepareSource(PlayableAudio playable, {int startPosition = 0}) =>
-      _activateSource(playable, startPosition: startPosition);
+  Future<void> prepareSource(
+    PlayableAudio playable, {
+    int startPosition = 0,
+    int index = -1,
+  }) => _activateSource(
+    playable,
+    index: index,
+    startPosition: startPosition,
+  );
 
   void _startPositionSaveTimer() {
     _positionSaveTimer?.cancel();
     _positionSaveTimer = Timer.periodic(
       const Duration(seconds: 5),
-      (_) => _savePosition(),
+      (_) => unawaited(_savePosition()),
     );
   }
 
@@ -723,6 +915,9 @@ class PlaybackViewModel extends _$PlaybackViewModel {
       decoded.forEach((key, value) {
         if (value is num) _trackPositions[key.toString()] = value.toInt();
       });
+      while (_trackPositions.length > _maxTrackPositions) {
+        _trackPositions.remove(_trackPositions.keys.first);
+      }
       AppLogger.debug(
         'PlaybackViewModel',
         '加载曲目播放位置: ${_trackPositions.length}条',
@@ -744,10 +939,15 @@ class PlaybackViewModel extends _$PlaybackViewModel {
     return _positionPersistChain;
   }
 
-  /// 记录某曲目已播放到的秒数（秒数变化时才落盘）
+  /// 记录某曲目已播放到的秒数（按 LRU 限制上限，秒数变化时才落盘）
   void _rememberPosition(String id, int seconds) {
     if (_disposed || seconds < 0 || _trackPositions[id] == seconds) return;
+    // 先删再插刷新 LRU 顺序
+    _trackPositions.remove(id);
     _trackPositions[id] = seconds;
+    while (_trackPositions.length > _maxTrackPositions) {
+      _trackPositions.remove(_trackPositions.keys.first);
+    }
     unawaited(_persistTrackPositions());
   }
 
@@ -773,17 +973,21 @@ class PlaybackViewModel extends _$PlaybackViewModel {
   }
 
   Future<void> _savePosition() async {
-    if (_disposed || state.currentPlayable == null) return;
-    final playable = state.currentPlayable!;
-    if (state.isCompleted) {
-      _forgetPosition(playable.id);
-    } else {
-      _rememberPosition(playable.id, state.position.inSeconds);
+    if (_disposed || !ref.mounted || state.currentPlayable == null) return;
+    try {
+      final playable = state.currentPlayable!;
+      if (state.isCompleted) {
+        _forgetPosition(playable.id);
+      } else {
+        _rememberPosition(playable.id, state.position.inSeconds);
+      }
+      await _storage!.setInt(
+        StorageKeys.currentPlaybackPosition,
+        state.isCompleted ? 0 : state.position.inSeconds,
+      );
+    } catch (e) {
+      AppLogger.warn('PlaybackViewModel', '保存播放位置失败: $e');
     }
-    await _storage!.setInt(
-      StorageKeys.currentPlaybackPosition,
-      state.isCompleted ? 0 : state.position.inSeconds,
-    );
   }
 
   void _recordHistory(PlayableAudio playable) {

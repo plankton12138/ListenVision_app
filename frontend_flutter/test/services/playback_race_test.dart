@@ -45,6 +45,8 @@ class ControlledAudioService extends Mock implements AudioPlayerService {
   @override
   Stream<void> get onPlayerComplete => const Stream.empty();
   @override
+  Stream<String> get errorStream => const Stream.empty();
+  @override
   Duration get position => Duration.zero;
   @override
   Duration? get duration => const Duration(minutes: 3);

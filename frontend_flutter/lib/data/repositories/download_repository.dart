@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:dio/dio.dart';
 
 import '../../core/utils/app_logger.dart';
+import '../../core/utils/local_track_id.dart';
 import '../../core/storage/shared_storage_service.dart';
 import '../../services/bilibili_api_service.dart';
 import '../../services/bilibili_downloader.dart';
@@ -33,6 +34,9 @@ class DownloadRepository {
   final BilibiliDownloader Function(BilibiliApiService) _downloaderFactory;
   final Map<int, Future<void>> _runningTasks = {};
   bool _disposed = false;
+  bool _isProcessingQueue = false;
+  bool _processQueueAgain = false;
+  bool _isScanningStalled = false;
   final DownloadSlotManager _slotManager;
 
   // 当前活跃的下载任务
@@ -40,6 +44,9 @@ class DownloadRepository {
 
   // 待处理任务队列 (存储 taskId)
   final List<int> _pendingQueue = [];
+
+  // 自动重试定时器（按 taskId 管理，可在取消/暂停/释放时清理）
+  final Map<int, Timer> _retryTimers = {};
 
   // 下载进度事件流
   final _progressController =
@@ -120,8 +127,8 @@ class DownloadRepository {
     String? albumTitle,
   }) async {
     return await _db.transaction<int>((txn) async {
-      // 用 bvid+cid 组合作为 source_id，使不同分P被视为独立 track
-      final sourceId = cid != null ? '${bvid}_p$cid' : bvid;
+      // 用规范的 bvid+cid source_id，使不同分P被视为独立 track
+      final sourceId = bilibiliTrackSourceId(bvid, cid: cid);
 
       int trackId;
       final existingTrack = await txn.query(
@@ -131,6 +138,7 @@ class DownloadRepository {
         limit: 1,
       );
 
+      final now = DateTime.now().toIso8601String();
       if (existingTrack.isNotEmpty) {
         trackId = existingTrack.first['id'] as int;
       } else {
@@ -141,8 +149,8 @@ class DownloadRepository {
           'artist': artist,
           'cover_url': coverUrl,
           'bvid': bvid,
-          'created_at': DateTime.now().toIso8601String(),
-          'updated_at': DateTime.now().toIso8601String(),
+          'created_at': now,
+          'updated_at': now,
         });
         AppLogger.info(
           'DownloadRepository',
@@ -151,17 +159,67 @@ class DownloadRepository {
       }
 
       // 按 track_id 查找已有下载任务
-      final existingTask = await txn.query(
+      final existingTaskRows = await txn.query(
         'download_tasks',
         where: 'track_id = ?',
         whereArgs: [trackId],
         limit: 1,
       );
-      if (existingTask.isNotEmpty) {
-        return existingTask.first['id'] as int;
+      if (existingTaskRows.isNotEmpty) {
+        final existing = DownloadTask.fromMap(existingTaskRows.first);
+        final existingId = existing.id!;
+        final missingCompletedFile =
+            existing.status == DownloadStatus.completed &&
+            (existing.savePath.isEmpty || !File(existing.savePath).existsSync());
+        if (existing.status == DownloadStatus.failed ||
+            existing.status == DownloadStatus.paused ||
+            existing.status == DownloadStatus.stalled ||
+            missingCompletedFile) {
+          await txn.update(
+            'download_tasks',
+            {
+              'url': url.isNotEmpty ? url : existing.url,
+              'save_path': savePath,
+              'title': title ?? existing.title,
+              'artist': artist ?? existing.artist,
+              'cover_url': coverUrl ?? existing.coverUrl,
+              'album_title': albumTitle ?? existing.albumTitle,
+              'status': DownloadStatus.pending.value,
+              'downloaded_bytes': missingCompletedFile
+                  ? 0
+                  : existing.downloadedBytes,
+              'total_bytes': missingCompletedFile ? 0 : existing.totalBytes,
+              'error_message': null,
+              'last_error': null,
+              'retry_count': 0,
+              'user_paused': 0,
+              'updated_at': now,
+            },
+            where: 'id = ?',
+            whereArgs: [existingId],
+          );
+          if (missingCompletedFile) {
+            await txn.update(
+              'tracks',
+              {
+                'is_downloaded': 0,
+                'local_path': null,
+                'download_status': 'pending',
+                'download_progress': 0,
+                'updated_at': now,
+              },
+              where: 'id = ?',
+              whereArgs: [trackId],
+            );
+          }
+          AppLogger.info(
+            'DownloadRepository',
+            '重置已有下载任务为 pending: $existingId (原状态: ${existing.status})',
+          );
+        }
+        return existingId;
       }
 
-      final now = DateTime.now().toIso8601String();
       final taskId = await txn.insert('download_tasks', {
         'track_id': trackId,
         'bvid': bvid,
@@ -205,6 +263,17 @@ class DownloadRepository {
   }
 
   Future<void> _runDownload(int taskId) async {
+    // 同步尝试占用并发槽位，确保连续 unawaited(startDownload(...)) 调用时
+    // 最多启动 _maxConcurrentDownloads 个任务，超出部分按 FIFO 入队。
+    if (!_slotManager.restoreSlot(taskId)) {
+      if (!_pendingQueue.contains(taskId)) {
+        _pendingQueue.add(taskId);
+        if (!_disposed) _queueController.add(taskId);
+      }
+      return;
+    }
+    _pendingQueue.remove(taskId);
+
     final token = CancelToken();
     _activeDownloads[taskId] = token;
     DownloadTask? task;
@@ -229,13 +298,11 @@ class DownloadRepository {
           task.status == DownloadStatus.failed) {
         return;
       }
-      if (!_slotManager.restoreSlot(taskId)) {
-        if (!_pendingQueue.contains(taskId)) _pendingQueue.add(taskId);
-        return;
-      }
       if (task.bvid == null) throw StateError('任务缺少 BVID');
       await _downloadTaskDao.setUserPaused(taskId, false);
-      await _downloadTaskDao.markAsDownloading(taskId);
+      if (task.status != DownloadStatus.downloading) {
+        await _downloadTaskDao.markAsDownloading(taskId);
+      }
       check();
       final formatName = SharedStorageService.instance.getDownloadFormat();
       final selectedFormat = AudioOutputFormat.values.firstWhere(
@@ -262,10 +329,6 @@ class DownloadRepository {
               .then((_) async {
                 if (!current()) return;
                 await _downloadTaskDao.updateProgressPercent(taskId, percent);
-                await _downloadTaskDao.updateProgressTimestamp(
-                  taskId,
-                  DateTime.now(),
-                );
                 if (current()) {
                   _progressController.add(
                     DownloadProgressEvent(
@@ -290,6 +353,8 @@ class DownloadRepository {
         throw StateError(result.error ?? '下载失败');
       }
       final completed = result;
+      final currentTask = task;
+      final completedAt = DateTime.now().toIso8601String();
       await _db.transaction<void>((txn) async {
         check();
         final rows = await txn.query(
@@ -305,14 +370,15 @@ class DownloadRepository {
             'save_path': completed.filePath,
             'total_bytes': completed.fileSize,
             'downloaded_bytes': completed.fileSize,
-            'temp_file_path': '${task!.savePath}.part.m4a',
+            'temp_file_path': '${currentTask.savePath}.part.m4a',
             'error_message': null,
-            'completed_at': DateTime.now().toIso8601String(),
+            'completed_at': completedAt,
+            'updated_at': completedAt,
           },
           where: 'id = ?',
           whereArgs: [taskId],
         );
-        if (task.trackId != null) {
+        if (currentTask.trackId != null) {
           await txn.update(
             'tracks',
             {
@@ -320,9 +386,10 @@ class DownloadRepository {
               'local_path': completed.filePath,
               'download_status': 'completed',
               'download_progress': 100,
+              'updated_at': completedAt,
             },
             where: 'id = ?',
-            whereArgs: [task.trackId],
+            whereArgs: [currentTask.trackId],
           );
         }
         check();
@@ -332,15 +399,15 @@ class DownloadRepository {
         _progressController.add(
           DownloadProgressEvent(
             taskId: taskId,
-            trackId: task.trackId,
-            bvid: task.bvid!,
+            trackId: currentTask.trackId,
+            bvid: currentTask.bvid!,
             progress: 100,
             stage: 'completed',
             message: completed.warning ?? '下载完成',
           ),
         );
       }
-      final raw = File('${task.savePath}.part.m4a');
+      final raw = File('${currentTask.savePath}.part.m4a');
       if (await raw.exists()) await raw.delete();
       await _downloadTaskDao.updateTempFilePath(taskId, null);
     } catch (error) {
@@ -390,7 +457,9 @@ class DownloadRepository {
         }
       }
       downloader?.dispose();
-      _activeDownloads.remove(taskId);
+      if (identical(_activeDownloads[taskId], token)) {
+        _activeDownloads.remove(taskId);
+      }
       _slotManager.releaseSlot(taskId);
       if (!_disposed) unawaited(_processQueue());
     }
@@ -411,49 +480,65 @@ class DownloadRepository {
     return messages[stage] ?? stage;
   }
 
-  /// 处理下载队列 - 启动队列中的下一个任务
+  /// 处理下载队列 - 填满所有空闲并发槽位
   Future<void> _processQueue() async {
     if (_disposed) return;
-    // 使用 SlotManager 检查是否有空闲槽位
-    if (!_slotManager.hasAvailableSlot) {
-      return; // 槽位已满，不处理队列
+    if (_isProcessingQueue) {
+      _processQueueAgain = true;
+      return;
     }
+    _isProcessingQueue = true;
+    try {
+      do {
+        _processQueueAgain = false;
+        while (!_disposed &&
+            _pendingQueue.isNotEmpty &&
+            _slotManager.hasAvailableSlot) {
+          final nextTaskId = _pendingQueue.removeAt(0);
 
-    // 从队列中取出下一个任务，使用槽位管理器确保并发数不会超过限制
-    while (!_disposed &&
-        _pendingQueue.isNotEmpty &&
-        _slotManager.hasAvailableSlot) {
-      final nextTaskId = _pendingQueue.removeAt(0);
+          // 通知队列变更
+          if (!_disposed) _queueController.add(nextTaskId);
 
-      // 通知队列变更
-      _queueController.add(nextTaskId);
+          // 检查任务状态，跳过已完成、已暂停、失败或不存在的任务
+          final task = await _downloadTaskDao.getById(nextTaskId);
+          if (_disposed) return;
+          if (task == null) {
+            AppLogger.warn('DownloadRepository', '队列中的任务不存在: $nextTaskId，跳过');
+            continue;
+          }
 
-      // ✅ 检查任务状态，跳过已完成或不存在的任务
-      final task = await _downloadTaskDao.getById(nextTaskId);
-      if (task == null) {
-        AppLogger.warn('DownloadRepository', '队列中的任务不存在: $nextTaskId，跳过');
-        continue;
-      }
+          if (task.status == DownloadStatus.completed) {
+            AppLogger.info('DownloadRepository', '队列中的任务已完成: $nextTaskId，跳过');
+            _slotManager.releaseSlot(nextTaskId);
+            continue;
+          }
 
-      // 已完成的任务不再下载
-      if (task.status == DownloadStatus.completed) {
-        AppLogger.info('DownloadRepository', '队列中的任务已完成: $nextTaskId，跳过');
-        _slotManager.releaseSlot(nextTaskId); // 释放可能占用的槽位
-        continue;
-      }
+          if (task.status == DownloadStatus.failed) {
+            AppLogger.info(
+              'DownloadRepository',
+              '队列中的任务已失败: $nextTaskId，需要手动重试',
+            );
+            continue;
+          }
 
-      // 失败的任务需要用户手动重试，不从队列自动启动
-      if (task.status == DownloadStatus.failed) {
-        AppLogger.info('DownloadRepository', '队列中的任务已失败: $nextTaskId，需要手动重试');
-        continue;
-      }
+          if (task.status == DownloadStatus.paused) {
+            AppLogger.info('DownloadRepository', '队列中的任务已暂停: $nextTaskId，跳过');
+            continue;
+          }
 
-      // 启动下载，startDownload 内部会处理槽位占用
-      AppLogger.info(
-        'DownloadRepository',
-        '队列任务开始下载: $nextTaskId, 槽位: ${_slotManager.slotStats}',
-      );
-      await startDownload(nextTaskId);
+          // 使用 unawaited 并发启动，让所有可用槽位同时拉满
+          AppLogger.info(
+            'DownloadRepository',
+            '队列任务开始下载: $nextTaskId, 槽位: ${_slotManager.slotStats}',
+          );
+          unawaited(startDownload(nextTaskId));
+        }
+      } while (!_disposed &&
+          _processQueueAgain &&
+          _pendingQueue.isNotEmpty &&
+          _slotManager.hasAvailableSlot);
+    } finally {
+      _isProcessingQueue = false;
     }
   }
 
@@ -463,6 +548,7 @@ class DownloadRepository {
   /// 1. 幂等性：已暂停或已完成则直接返回
   /// 2. 超时机制：后端取消操作设置 5 秒超时
   Future<void> pauseDownload(int taskId) async {
+    _retryTimers.remove(taskId)?.cancel();
     _activeDownloads[taskId]?.cancel('用户暂停');
     _pendingQueue.remove(taskId);
     await _runningTasks[taskId];
@@ -481,10 +567,21 @@ class DownloadRepository {
   /// 注意：此方法会立即返回，下载在后台执行。这是为了避免阻塞 UI 操作。
   Future<void> resumeDownload(int taskId) async {
     if (_disposed) return;
+    _retryTimers.remove(taskId)?.cancel();
     await _runningTasks[taskId];
-    // 先更新状态为 pending，确保任务可以重新进入下载流程
-    await _downloadTaskDao.markAsPending(taskId);
+    if (_disposed) return;
+    final task = await _downloadTaskDao.getById(taskId);
+    if (task == null || task.status == DownloadStatus.completed) return;
+
+    // 避免对已处于 pending 的任务重复调用 markAsPending 触发 InvalidStateTransitionError
+    if (task.status == DownloadStatus.downloading) {
+      await _downloadTaskDao.resetTaskStatus(taskId, DownloadStatus.pending);
+    } else if (task.status != DownloadStatus.pending) {
+      await _downloadTaskDao.markAsPending(taskId);
+    }
     await _downloadTaskDao.setUserPaused(taskId, false);
+    // 先从待处理队列去重，避免 rebuildState 与 resumeDownload 重复入队
+    _pendingQueue.remove(taskId);
 
     // 不等待 startDownload 完成，让它异步执行
     // 这样可以避免阻塞 UI，允许用户在下载过程中进行其他操作
@@ -495,6 +592,7 @@ class DownloadRepository {
 
   /// 取消下载
   Future<void> cancelDownload(int taskId) async {
+    _retryTimers.remove(taskId)?.cancel();
     _activeDownloads[taskId]?.cancel('用户取消');
     _pendingQueue.remove(taskId);
     await _runningTasks[taskId];
@@ -509,13 +607,13 @@ class DownloadRepository {
   ///
   /// [deleteFile] 是否同时删除已下载的文件
   Future<void> deleteDownloadTask(int taskId, {bool deleteFile = false}) async {
+    _retryTimers.remove(taskId)?.cancel();
     _activeDownloads[taskId]?.cancel('用户删除任务');
     await _runningTasks[taskId];
     final task = await _downloadTaskDao.getById(taskId);
 
     // 如果任务在队列中，从队列移除
-    if (_pendingQueue.contains(taskId)) {
-      _pendingQueue.remove(taskId);
+    if (_pendingQueue.remove(taskId) && !_disposed) {
       _queueController.add(taskId);
     }
 
@@ -647,9 +745,11 @@ class DownloadRepository {
   Future<void> retryFailed() async {
     final failedTasks = await _downloadTaskDao.getFailed();
     for (final task in failedTasks) {
+      if (_disposed) return;
       if (task.id != null) {
         await _downloadTaskDao.updateStatus(task.id!, DownloadStatus.pending);
-        await startDownload(task.id!);
+        _pendingQueue.remove(task.id!);
+        unawaited(startDownload(task.id!));
       }
     }
     AppLogger.info('DownloadRepository', '重试 ${failedTasks.length} 个失败任务');
@@ -659,10 +759,13 @@ class DownloadRepository {
   Future<void> retryStalledAll() async {
     final stalledTasks = await _downloadTaskDao.getStalledTasks();
     for (final task in stalledTasks) {
+      if (_disposed) return;
       if (task.id != null) {
+        _retryTimers.remove(task.id!)?.cancel();
         await _downloadTaskDao.markAsPending(task.id!);
         await _downloadTaskDao.setUserPaused(task.id!, false);
-        await startDownload(task.id!);
+        _pendingQueue.remove(task.id!);
+        unawaited(startDownload(task.id!));
       }
     }
     AppLogger.info('DownloadRepository', '重试 ${stalledTasks.length} 个卡死任务');
@@ -670,10 +773,13 @@ class DownloadRepository {
 
   /// 强制恢复单个任务（忽略状态）
   Future<void> forceResume(int taskId) async {
+    _retryTimers.remove(taskId)?.cancel();
     _activeDownloads[taskId]?.cancel('重新开始');
     await _runningTasks[taskId];
+    if (_disposed) return;
     await _downloadTaskDao.resetTaskStatus(taskId, DownloadStatus.pending);
     await _downloadTaskDao.setUserPaused(taskId, false);
+    _pendingQueue.remove(taskId);
     unawaited(startDownload(taskId));
   }
 
@@ -681,7 +787,9 @@ class DownloadRepository {
   Future<void> startAllPending() async {
     final pendingTasks = await _downloadTaskDao.getPending();
     for (final task in pendingTasks) {
+      if (_disposed) return;
       if (task.id != null) {
+        _pendingQueue.remove(task.id!);
         unawaited(startDownload(task.id!));
       }
     }
@@ -829,12 +937,13 @@ class DownloadRepository {
   void _startWatchdog() {
     _watchdogTimer?.cancel();
     _watchdogTimer = Timer.periodic(_watchdogInterval, (_) {
-      _scanForStalledTasks();
+      unawaited(_scanForStalledTasks());
     });
   }
 
   Future<void> _scanForStalledTasks() async {
-    if (_disposed) return;
+    if (_disposed || _isScanningStalled) return;
+    _isScanningStalled = true;
     try {
       final now = DateTime.now();
       final downloadingTasks = await _downloadTaskDao.getDownloading();
@@ -866,12 +975,15 @@ class DownloadRepository {
       }
     } catch (e) {
       AppLogger.error('DownloadRepository', '卡死检测失败: $e');
+    } finally {
+      _isScanningStalled = false;
     }
   }
 
   Future<void> _scheduleAutoRetry(int taskId) async {
+    if (_disposed) return;
     final task = await _downloadTaskDao.getById(taskId);
-    if (task == null || task.userPaused) return;
+    if (_disposed || task == null || task.userPaused) return;
 
     if (task.retryCount >= _maxAutoRetries) {
       await _downloadTaskDao.markAsFailed(taskId, errorMessage: '卡死重试次数超过上限');
@@ -889,14 +1001,23 @@ class DownloadRepository {
       '计划自动重试: taskId=$taskId, retry=$nextRetryCount, delay=${delay.inSeconds}s',
     );
 
-    Future.delayed(delay, () async {
+    _retryTimers[taskId]?.cancel();
+    _retryTimers[taskId] = Timer(delay, () {
+      _retryTimers.remove(taskId);
       if (_disposed) return;
-      final latest = await _downloadTaskDao.getById(taskId);
-      if (latest == null || latest.userPaused) return;
-      if (latest.status != DownloadStatus.stalled) return;
+      unawaited(() async {
+        try {
+          final latest = await _downloadTaskDao.getById(taskId);
+          if (_disposed || latest == null || latest.userPaused) return;
+          if (latest.status != DownloadStatus.stalled) return;
 
-      await _downloadTaskDao.markAsPending(taskId);
-      await startDownload(taskId);
+          await _downloadTaskDao.markAsPending(taskId);
+          _pendingQueue.remove(taskId);
+          unawaited(startDownload(taskId));
+        } catch (e) {
+          AppLogger.error('DownloadRepository', '自动重试任务失败: taskId=$taskId - $e');
+        }
+      }());
     });
   }
 
@@ -915,6 +1036,10 @@ class DownloadRepository {
     _activeDownloads.clear();
     _pendingQueue.clear();
     _watchdogTimer?.cancel();
+    for (final timer in _retryTimers.values) {
+      timer.cancel();
+    }
+    _retryTimers.clear();
     _progressController.close();
     _queueController.close();
   }

@@ -1,5 +1,33 @@
+import 'dart:io';
+import 'dart:typed_data';
+
+import 'package:dio/dio.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:listenvision/core/utils/audio_metadata_helper.dart';
 import 'package:listenvision/services/metadata_service.dart';
+
+class _StubAdapter implements HttpClientAdapter {
+  final Future<ResponseBody> Function(RequestOptions options) handler;
+  bool closed = false;
+  final List<RequestOptions> requests = [];
+
+  _StubAdapter(this.handler);
+
+  @override
+  Future<ResponseBody> fetch(
+    RequestOptions options,
+    Stream<Uint8List>? requestStream,
+    Future<void>? cancelFuture,
+  ) {
+    requests.add(options);
+    return handler(options);
+  }
+
+  @override
+  void close({bool force = false}) {
+    closed = true;
+  }
+}
 
 void main() {
   group('MetadataService', () {
@@ -15,6 +43,7 @@ void main() {
 
     test('should create service with default values', () {
       expect(service.cacheSize, 0);
+      expect(service.cacheBytes, 0);
     });
 
     test('should extract metadata from path', () {
@@ -67,12 +96,10 @@ void main() {
     });
 
     test('should clear cache', () {
-      // 缓存初始为空
       expect(service.cacheSize, 0);
-
-      // 清除缓存不会抛出异常
       expect(() => service.clearCache(), returnsNormally);
       expect(service.cacheSize, 0);
+      expect(service.cacheBytes, 0);
     });
 
     test('should dispose without errors', () {
@@ -82,6 +109,66 @@ void main() {
     test('should handle multiple dispose calls', () {
       service.dispose();
       expect(() => service.dispose(), returnsNormally);
+    });
+
+    test('should not close injected external Dio on dispose', () {
+      final externalDio = Dio();
+      final adapter = _StubAdapter(
+        (_) async => ResponseBody.fromBytes([1, 2, 3], 200),
+      );
+      externalDio.httpClientAdapter = adapter;
+
+      final customService = MetadataService(dio: externalDio);
+      customService.dispose();
+
+      expect(adapter.closed, isFalse);
+      externalDio.close();
+    });
+
+    test('loadOnlineCover normalizes Bilibili URL, sends headers, and enforces byte cache cap', () async {
+      final adapter = _StubAdapter((options) async {
+        return ResponseBody.fromBytes(List<int>.filled(60, 7), 200);
+      });
+      final bounded = MetadataService(maxCacheSize: 10, maxCacheBytes: 100);
+      bounded.setHttpClientAdapter(adapter);
+      addTearDown(bounded.dispose);
+
+      final first = await bounded.loadOnlineCover('//i0.hdslb.com/cover1.jpg');
+      expect(first, hasLength(60));
+      expect(adapter.requests.first.uri.toString(), 'https://i0.hdslb.com/cover1.jpg');
+      expect(adapter.requests.first.headers['Referer'], 'https://www.bilibili.com/');
+      expect(bounded.cacheSize, 1);
+      expect(bounded.cacheBytes, 60);
+
+      // 第二张 60B 超过 100B 上限时应淘汰第一张
+      final second = await bounded.loadOnlineCover('http://i0.hdslb.com/cover2.jpg');
+      expect(second, hasLength(60));
+      expect(bounded.cacheSize, 1);
+      expect(bounded.cacheBytes, 60);
+    });
+
+    test('AudioMetadataHelper.isM4sFormat handles .m4s without file and closes FD for .m4a', () async {
+      expect(AudioMetadataHelper.isM4sFormat('virtual_only.m4s'), isTrue);
+
+      final dir = await Directory.systemTemp.createTemp('listenvision-meta-');
+      addTearDown(() => dir.delete(recursive: true));
+
+      final validM4a = File('${dir.path}/valid.m4a');
+      await validM4a.writeAsBytes([
+        0x00, 0x00, 0x00, 0x18,
+        0x66, 0x74, 0x79, 0x70, // 'ftyp'
+        0x4D, 0x34, 0x41, 0x20,
+        0x00, 0x00, 0x00, 0x00,
+      ]);
+      expect(AudioMetadataHelper.isM4sFormat(validM4a.path), isFalse);
+
+      final rawM4sAsM4a = File('${dir.path}/segment.m4a');
+      await rawM4sAsM4a.writeAsBytes(List<int>.filled(16, 0x11));
+      expect(AudioMetadataHelper.isM4sFormat(rawM4sAsM4a.path), isTrue);
+
+      // 能正常删除说明文件句柄已正确关闭（尤其在 Windows 上）
+      await validM4a.delete();
+      await rawM4sAsM4a.delete();
     });
 
     test('should create MetadataResult with default values', () {

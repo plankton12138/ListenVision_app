@@ -9,6 +9,7 @@ import 'package:listenvision/data/database/app_database.dart';
 import 'package:listenvision/data/database/download_task_dao.dart';
 import 'package:listenvision/data/database/track_dao.dart';
 import 'package:listenvision/data/repositories/download_repository.dart';
+import 'package:listenvision/data/repositories/download_slot_manager.dart';
 import 'package:listenvision/models/download_task.dart';
 import 'package:listenvision/services/bilibili_api_service.dart';
 import 'package:listenvision/services/bilibili_downloader.dart';
@@ -250,11 +251,15 @@ void main() {
       expect(await input.readAsString(), 'source');
     });
     test('启动尚未完成时取消也会终止随后获得的进程', () async {
+      final startInvoked = Completer<void>();
       final starting = Completer<Process>();
       final process = FakeConversionProcess();
       final converter = FfmpegService(
         supportsConversion: true,
-        startProcess: (_, _) => starting.future,
+        startProcess: (_, _) {
+          if (!startInvoked.isCompleted) startInvoked.complete();
+          return starting.future;
+        },
       );
       final token = CancelToken();
       final result = converter.convert(
@@ -266,7 +271,7 @@ void main() {
         result,
         throwsA(isA<TaskCanceledException>()),
       );
-      await Future<void>.delayed(Duration.zero);
+      await startInvoked.future.timeout(const Duration(seconds: 3));
       token.cancel();
       starting.complete(process);
       await assertion;
@@ -375,5 +380,224 @@ void main() {
       expect(await DownloadTaskDao(db).getById(taskId), isNull);
       expect(repo.activeDownloadCount, 0);
     });
+
+    test('完成事务同时更新 download_tasks 与 tracks 的 updated_at', () async {
+      final before = DateTime.now().subtract(const Duration(seconds: 1));
+      final run = repo.startDownload(taskId);
+      await downloader.started.future;
+      final output = File('${temp.path}/done.m4a');
+      await output.writeAsString('audio');
+      downloader.finished.complete(
+        DownloadResult(success: true, filePath: output.path, fileSize: 5),
+      );
+      await run;
+
+      final task = (await DownloadTaskDao(db).getById(taskId))!;
+      final track = (await TrackDao(db).getById(task.trackId!))!;
+      expect(task.updatedAt, isNotNull);
+      expect(task.updatedAt!.isAfter(before), isTrue);
+      expect(track.updatedAt, isNotNull);
+      expect(track.updatedAt!.isAfter(before), isTrue);
+    });
+
+    test('addDownloadTask 会重置已有 failed/paused 任务为 pending 而非返回卡死状态', () async {
+      await DownloadTaskDao(db).markAsFailed(taskId, errorMessage: 'net err');
+      final reusedId = await repo.addDownloadTask(
+        bvid: 'BVtest',
+        title: 'test-retry',
+        savePath: '${temp.path}/requested.m4a',
+      );
+      expect(reusedId, taskId);
+      final task = (await DownloadTaskDao(db).getById(taskId))!;
+      expect(task.status, DownloadStatus.pending);
+      expect(task.errorMessage, isNull);
+    });
   });
+
+  group('并发槽位调度与崩溃恢复', () {
+    late AppDatabase db;
+
+    setUp(() async {
+      db = AppDatabase.forTesting(
+        path: '${temp.path}/concurrent.db',
+        factory: databaseFactoryFfi,
+      );
+    });
+    tearDown(() async {
+      await db.close();
+    });
+
+    test('DownloadSlotManager.restoreSlot 严格遵守 maxSlots 上限', () {
+      final manager = DownloadSlotManager(maxSlots: 2);
+      expect(manager.occupySlot(1), isTrue);
+      manager.reserveSlot(1);
+      expect(manager.occupySlot(2), isTrue);
+      expect(manager.occupySlot(3), isTrue);
+      // 两个槽位均已被 2 和 3 占用，预留的 1 不得突破并发上限
+      expect(manager.occupiedCount, 2);
+      expect(manager.restoreSlot(1), isFalse);
+      expect(manager.occupiedCount, 2);
+
+      manager.releaseSlot(2);
+      expect(manager.restoreSlot(1), isTrue);
+      expect(manager.occupiedCount, 2);
+    });
+
+    test('5 个任务并发调度时同时拉满 3 个槽位，完成后按 FIFO 自动补位', () async {
+      final downloaders = <String, ControlledDownloader>{
+        for (var i = 1; i <= 5; i++) 'BVslot$i': ControlledDownloader(),
+      };
+      final repo = DownloadRepository(
+        db: db,
+        downloaderFactory: (_) =>
+            _DispatchDownloader((bvid) => downloaders[bvid]!),
+      );
+      addTearDown(repo.dispose);
+
+      final taskIds = <int>[];
+      for (var i = 1; i <= 5; i++) {
+        taskIds.add(
+          await repo.addDownloadTask(
+            bvid: 'BVslot$i',
+            title: 'track-$i',
+            savePath: '${temp.path}/slot$i.m4a',
+          ),
+        );
+      }
+
+      // 按顺序并发触发 5 个任务（不依赖 DAO 排序方向）
+      for (final id in taskIds) {
+        unawaited(repo.startDownload(id));
+      }
+
+      // 确定性等待前 3 个并发任务全部进入下载
+      await Future.wait([
+        for (var i = 1; i <= 3; i++) downloaders['BVslot$i']!.started.future,
+      ]).timeout(const Duration(seconds: 5));
+
+      expect(repo.activeDownloadCount, 3);
+      expect(repo.pendingQueueLength, 2);
+      expect(repo.getQueuedTaskIds(), [taskIds[3], taskIds[4]]);
+      expect(downloaders['BVslot4']!.started.isCompleted, isFalse);
+
+      // 完成第 1 个任务，第 4 个任务应自动进入并发槽位
+      final file1 = File('${temp.path}/done1.m4a');
+      await file1.writeAsString('a1');
+      downloaders['BVslot1']!.finished.complete(
+        DownloadResult(success: true, filePath: file1.path, fileSize: 2),
+      );
+
+      await downloaders['BVslot4']!.started.future.timeout(
+        const Duration(seconds: 5),
+      );
+      expect(repo.activeDownloadCount, 3);
+      expect(repo.getQueuedTaskIds(), [taskIds[4]]);
+
+      // 完成剩余 4 个任务
+      for (var i = 2; i <= 4; i++) {
+        final f = File('${temp.path}/done$i.m4a');
+        await f.writeAsString('a$i');
+        downloaders['BVslot$i']!.finished.complete(
+          DownloadResult(success: true, filePath: f.path, fileSize: 2),
+        );
+      }
+
+      await downloaders['BVslot5']!.started.future.timeout(
+        const Duration(seconds: 5),
+      );
+      final file5 = File('${temp.path}/done5.m4a');
+      await file5.writeAsString('a5');
+      downloaders['BVslot5']!.finished.complete(
+        DownloadResult(success: true, filePath: file5.path, fileSize: 2),
+      );
+
+      // 等待全部状态写回 completed 且所有槽位释放
+      for (var wait = 0; wait < 120; wait++) {
+        final completed = await repo.getCompletedTasks();
+        if (completed.length == 5 && repo.activeDownloadCount == 0) break;
+        await Future<void>.delayed(const Duration(milliseconds: 25));
+      }
+
+      final completed = await repo.getCompletedTasks();
+      expect(completed.length, 5);
+      expect(repo.activeDownloadCount, 0);
+      expect(repo.pendingQueueLength, 0);
+    });
+
+    test('崩溃恢复 rebuildState 后调用 resumeDownload 不抛出 InvalidStateTransitionError 且无重复入队', () async {
+      final downloader = ControlledDownloader();
+      final repo = DownloadRepository(
+        db: db,
+        downloaderFactory: (_) => downloader,
+      );
+      addTearDown(repo.dispose);
+
+      final taskId = await repo.addDownloadTask(
+        bvid: 'BVcrash1',
+        title: 'crash-track',
+        savePath: '${temp.path}/crash.m4a',
+      );
+      // 模拟应用崩溃前任务停留在 downloading 状态
+      await DownloadTaskDao(db).resetTaskStatus(
+        taskId,
+        DownloadStatus.downloading,
+      );
+
+      await repo.rebuildState();
+      final afterRebuild = (await DownloadTaskDao(db).getById(taskId))!;
+      expect(afterRebuild.status, DownloadStatus.pending);
+      expect(repo.getQueuedTaskIds(), [taskId]);
+
+      // 崩溃恢复调用 resumeDownload，不应对 pending -> pending 抛异常
+      await repo.resumeDownload(taskId);
+      await downloader.started.future.timeout(const Duration(seconds: 3));
+      expect(repo.getQueuedTaskIds(), isEmpty);
+
+      final output = File('${temp.path}/crash_done.m4a');
+      await output.writeAsString('ok');
+      downloader.finished.complete(
+        DownloadResult(success: true, filePath: output.path, fileSize: 2),
+      );
+
+      for (var wait = 0; wait < 40; wait++) {
+        final latest = await DownloadTaskDao(db).getById(taskId);
+        if (latest?.status == DownloadStatus.completed) break;
+        await Future<void>.delayed(const Duration(milliseconds: 25));
+      }
+      final finalTask = (await DownloadTaskDao(db).getById(taskId))!;
+      expect(finalTask.status, DownloadStatus.completed);
+    });
+  });
+}
+
+class _DispatchDownloader extends BilibiliDownloader {
+  final ControlledDownloader Function(String bvid) resolve;
+  _DispatchDownloader(this.resolve) : super(BilibiliApiService());
+
+  @override
+  Future<DownloadResult> download({
+    required String bvid,
+    int? cid,
+    required String saveDir,
+    required String fileName,
+    String? albumTitle,
+    AudioOutputFormat? format,
+    String? tempPath,
+    CancelToken? cancelToken,
+    bool downloadCover = true,
+    void Function(int, String)? onProgress,
+  }) {
+    return resolve(bvid).download(
+      bvid: bvid,
+      cid: cid,
+      saveDir: saveDir,
+      fileName: fileName,
+      albumTitle: albumTitle,
+      format: format,
+      tempPath: tempPath,
+      cancelToken: cancelToken,
+      downloadCover: downloadCover,
+      onProgress: onProgress,
+    );
+  }
 }

@@ -60,7 +60,7 @@ final class DownloadViewModelProvider
   DownloadViewModel create() => DownloadViewModel();
 }
 
-String _$downloadViewModelHash() => r'929d4ef9f010e7a0ece10ca85cc30a5766e07f7f';
+String _$downloadViewModelHash() => r'e1feb26ca6aaa5cc7ea7d16795c4cda9c0c64c4c';
 
 /// 下载管理 ViewModel（Riverpod 3.0 AsyncNotifier 模式）
 ///
